@@ -1,0 +1,12 @@
+from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("auth/login/", views.LoginView.as_view(), name="auth-login"),
+    path("auth/refresh/", views.RefreshView.as_view(), name="auth-refresh"),
+    path("auth/me/", views.MeView.as_view(), name="auth-me"),
+    path("branches/", views.BranchListView.as_view(), name="branch-list"),
+    path("stock/", views.StockListView.as_view(), name="stock-list"),
+    path("stock/<int:pk>/", views.StockDetailView.as_view(), name="stock-detail"),
+]

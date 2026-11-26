@@ -1,0 +1,129 @@
+"""Milestone 1 shared masters and branch stock."""
+from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from django.db import models
+
+ROLE_STAFF = "staff"
+ROLE_MANAGER = "manager"
+ROLE_SUPER_ADMIN = "super_admin"
+
+ROLE_CHOICES = [
+    (ROLE_STAFF, "Billing Staff / Sales Executive"),
+    (ROLE_MANAGER, "Shop Manager"),
+    (ROLE_SUPER_ADMIN, "Super Admin / Head Office"),
+]
+
+
+class Branch(models.Model):
+    code = models.CharField(max_length=16, unique=True)
+    name = models.CharField(max_length=120)
+    address = models.TextField(blank=True)
+    phone = models.CharField(max_length=32, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["code"]
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
+
+    def save(self, *args, **kwargs):
+        self.code = self.code.strip().upper()
+        super().save(*args, **kwargs)
+
+
+class UserManager(BaseUserManager):
+    use_in_migrations = True
+
+    def create_user(self, email, password=None, **extra_fields):
+        if not email:
+            raise ValueError("An email address is required")
+        email = self.normalize_email(email)
+        user = self.model(email=email, **extra_fields)
+        user.set_password(password)
+        user.save(using=self._db)
+        return user
+
+    def create_superuser(self, email, password=None, **extra_fields):
+        extra_fields.setdefault("role", ROLE_SUPER_ADMIN)
+        extra_fields.setdefault("is_staff", True)
+        extra_fields.setdefault("is_superuser", True)
+        if extra_fields.get("role") != ROLE_SUPER_ADMIN:
+            raise ValueError("A superuser must have the super_admin role")
+        if not extra_fields.get("is_staff") or not extra_fields.get("is_superuser"):
+            raise ValueError("A superuser must have is_staff and is_superuser set")
+        return self.create_user(email, password, **extra_fields)
+
+
+class User(AbstractBaseUser, PermissionsMixin):
+    email = models.EmailField(unique=True)
+    full_name = models.CharField(max_length=150)
+    role = models.CharField(max_length=32, choices=ROLE_CHOICES, default=ROLE_STAFF)
+    branch = models.ForeignKey(
+        Branch,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="users",
+    )
+    is_active = models.BooleanField(default=True)
+    is_staff = models.BooleanField(default=False)
+    date_joined = models.DateTimeField(auto_now_add=True)
+
+    objects = UserManager()
+
+    USERNAME_FIELD = "email"
+    REQUIRED_FIELDS = ["full_name"]
+
+    class Meta:
+        ordering = ["email"]
+
+    def __str__(self):
+        return self.email
+
+    @property
+    def can_view_all_branches(self):
+        return self.is_superuser or self.role == ROLE_SUPER_ADMIN
+
+
+class Product(models.Model):
+    sku = models.CharField(max_length=64, unique=True)
+    name = models.CharField(max_length=200)
+    category = models.CharField(max_length=64, blank=True)
+    brand = models.CharField(max_length=120, blank=True)
+    sell_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sku"]
+
+    def __str__(self):
+        return f"{self.sku} - {self.name}"
+
+    def save(self, *args, **kwargs):
+        self.sku = self.sku.strip().upper()
+        super().save(*args, **kwargs)
+
+
+class BranchStock(models.Model):
+    branch = models.ForeignKey(Branch, on_delete=models.PROTECT, related_name="stock")
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="stock")
+    quantity_on_hand = models.PositiveIntegerField(default=0)
+    reorder_level = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["branch__code", "product__sku"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["branch", "product"], name="uniq_branch_product_stock"
+            )
+        ]
+        indexes = [models.Index(fields=["branch", "product"])]
+
+    def __str__(self):
+        return f"{self.branch.code}:{self.product.sku} = {self.quantity_on_hand}"

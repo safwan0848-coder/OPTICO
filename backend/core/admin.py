@@ -1,0 +1,50 @@
+from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
+
+from .models import Branch, BranchStock, Product, User
+
+
+@admin.register(Branch)
+class BranchAdmin(admin.ModelAdmin):
+    list_display = ("code", "name", "phone", "is_active")
+    search_fields = ("code", "name")
+    list_filter = ("is_active",)
+
+
+@admin.register(User)
+class UserAdmin(DjangoUserAdmin):
+    fieldsets = (
+        (None, {"fields": ("email", "password")}),
+        ("Profile", {"fields": ("full_name", "role", "branch")}),
+        (
+            "Permissions",
+            {"fields": ("is_active", "is_staff", "is_superuser", "groups", "user_permissions")},
+        ),
+        ("Important dates", {"fields": ("last_login", "date_joined")}),
+    )
+    add_fieldsets = (
+        (
+            None,
+            {
+                "classes": ("wide",),
+                "fields": ("email", "full_name", "role", "branch", "password1", "password2"),
+            },
+        ),
+    )
+    list_display = ("email", "full_name", "role", "branch", "is_active")
+    list_filter = ("role", "is_active", "branch")
+    search_fields = ("email", "full_name")
+    ordering = ("email",)
+
+
+@admin.register(Product)
+class ProductAdmin(admin.ModelAdmin):
+    list_display = ("sku", "name", "category", "brand", "sell_price", "is_active")
+    search_fields = ("sku", "name", "brand")
+
+
+@admin.register(BranchStock)
+class BranchStockAdmin(admin.ModelAdmin):
+    list_display = ("branch", "product", "quantity_on_hand", "reorder_level")
+    list_filter = ("branch",)
+    search_fields = ("product__sku", "product__name")
