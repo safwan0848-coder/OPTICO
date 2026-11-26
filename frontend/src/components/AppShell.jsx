@@ -9,6 +9,8 @@ export default function AppShell({ children }) {
   const navigate = useNavigate();
   const user = getStoredUser();
   const canWrite = user?.role === "super_admin" || user?.is_superuser;
+  const canPostStock =
+    canWrite || (user?.role === "manager" && Boolean(user?.branch));
   const branchLabel = user?.branch
     ? `${user.branch.code} · ${user.branch.name}`
     : "All branches";
@@ -42,11 +44,18 @@ export default function AppShell({ children }) {
               Add product
             </NavLink>
           )}
-          <NavLink to="/stock" className={navClass}>
+          <NavLink to="/stock" end className={navClass}>
             Branch stock
           </NavLink>
+          {canPostStock && (
+            <NavLink to="/stock/add" className={navClass}>
+              Add stock
+            </NavLink>
+          )}
+          <NavLink to="/stock/history" className={navClass}>
+            Stock history
+          </NavLink>
           <span className="app-nav-link app-nav-link-disabled">Barcode &amp; labels</span>
-          <span className="app-nav-link app-nav-link-disabled">Stock movement</span>
           <span className="app-nav-link app-nav-link-disabled">Bulk import</span>
 
           <p className="app-nav-heading">Customers &amp; prescriptions</p>
@@ -79,8 +88,16 @@ export default function AppShell({ children }) {
                 Add product
               </NavLink>
             )}
-            <NavLink to="/stock" className={navClass}>
+            <NavLink to="/stock" end className={navClass}>
               Branch stock
+            </NavLink>
+            {canPostStock && (
+              <NavLink to="/stock/add" className={navClass}>
+                Add stock
+              </NavLink>
+            )}
+            <NavLink to="/stock/history" className={navClass}>
+              Stock history
             </NavLink>
           </nav>
 

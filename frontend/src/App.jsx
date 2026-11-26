@@ -5,6 +5,8 @@ import LoginPage from "./pages/Login";
 import ProductFormPage from "./pages/ProductForm";
 import ProductDetailsPage from "./pages/ProductDetails";
 import StockPage from "./pages/Stock";
+import StockEntryPage from "./pages/StockEntry";
+import StockHistoryPage from "./pages/StockHistory";
 
 function ProtectedRoute({ children }) {
   if (!getToken()) {
@@ -26,6 +28,22 @@ export default function App() {
           element={
             <ProtectedRoute>
               <StockPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/stock/add"
+          element={
+            <ProtectedRoute>
+              <StockEntryPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/stock/history"
+          element={
+            <ProtectedRoute>
+              <StockHistoryPage />
             </ProtectedRoute>
           }
         />

@@ -1,6 +1,7 @@
 """Milestone 1 shared masters and branch stock."""
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
+from django.db.models import Q
 import json
 import uuid
 
@@ -12,6 +13,13 @@ ROLE_CHOICES = [
     (ROLE_STAFF, "Billing Staff / Sales Executive"),
     (ROLE_MANAGER, "Shop Manager"),
     (ROLE_SUPER_ADMIN, "Super Admin / Head Office"),
+]
+
+ENTRY_OPENING = "opening_stock"
+ENTRY_RECEIVED = "stock_received"
+ENTRY_TYPE_CHOICES = [
+    (ENTRY_OPENING, "Opening Stock"),
+    (ENTRY_RECEIVED, "Stock Received"),
 ]
 
 
@@ -191,20 +199,87 @@ class ProductVariant(models.Model):
 
 
 class BranchStock(models.Model):
+    """A branch balance for one catalog product or one exact variant.
+
+    Rows with ``variant=None`` are legacy product-level stock. They stay visible
+    in stock reports but are never assigned to a variant without a reliable
+    mapping. New entries for multi-variant products always use a variant row.
+    """
+
     branch = models.ForeignKey(Branch, on_delete=models.PROTECT, related_name="stock")
     product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="stock")
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="variant_stock",
+    )
     quantity_on_hand = models.PositiveIntegerField(default=0)
     reorder_level = models.PositiveIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["branch__code", "product__sku"]
+        ordering = ["branch__code", "product__sku", "variant__sku"]
         constraints = [
             models.UniqueConstraint(
-                fields=["branch", "product"], name="uniq_branch_product_stock"
-            )
+                fields=["branch", "product", "variant"],
+                condition=Q(variant__isnull=False),
+                name="uniq_branch_product_variant_stock",
+            ),
+            models.UniqueConstraint(
+                fields=["branch", "product"],
+                condition=Q(variant__isnull=True),
+                name="uniq_branch_product_legacy_stock",
+            ),
         ]
-        indexes = [models.Index(fields=["branch", "product"])]
+        indexes = [models.Index(fields=["branch", "product", "variant"])]
 
     def __str__(self):
-        return f"{self.branch.code}:{self.product.sku} = {self.quantity_on_hand}"
+        item = self.variant.sku if self.variant_id else self.product.sku
+        return f"{self.branch.code}:{item} = {self.quantity_on_hand}"
+
+
+class StockMovement(models.Model):
+    """An auditable, retry-safe stock entry for one branch item."""
+
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="stock_movements"
+    )
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="stock_movements"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="stock_movements",
+    )
+    entry_type = models.CharField(max_length=32, choices=ENTRY_TYPE_CHOICES)
+    quantity_added = models.PositiveIntegerField()
+    balance_after = models.PositiveIntegerField()
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="stock_movements"
+    )
+    posted_at = models.DateTimeField(auto_now_add=True)
+    idempotency_key = models.CharField(max_length=64, unique=True)
+
+    class Meta:
+        ordering = ["-posted_at", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "posted_at"]),
+            models.Index(fields=["branch", "product", "variant"]),
+        ]
+
+    def __str__(self):
+        item = self.variant.sku if self.variant_id else self.product.sku
+        return f"{self.branch.code}:{item} +{self.quantity_added} ({self.entry_type})"
+
+    @property
+    def item_label(self):
+        if self.variant_id:
+            return f"{self.product.name} · {self.variant.name} ({self.variant.sku})"
+        return f"{self.product.name} ({self.product.sku})"

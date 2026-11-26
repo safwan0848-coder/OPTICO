@@ -3,9 +3,11 @@ from decimal import Decimal
 from io import BytesIO
 import json
 import tempfile
+import uuid
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.test import TestCase
 from django.test.utils import override_settings
 from PIL import Image
@@ -18,6 +20,7 @@ from .models import (
     Product,
     ProductImage,
     ProductVariant,
+    StockMovement,
     User,
     ROLE_MANAGER,
     ROLE_STAFF,
@@ -1030,3 +1033,555 @@ class ProductVariantPersistenceTests(APITestCase):
             ProductVariant.objects.filter(product_id=other_id).count(), 2
         )
         self.assertEqual(other_product.sku, "STAB-OTHER")
+
+
+class StockEntryApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="A", name="Branch A")
+        cls.branch_b = Branch.objects.create(code="B", name="Branch B")
+        cls.inactive_branch = Branch.objects.create(
+            code="X", name="Inactive Branch", is_active=False
+        )
+
+        cls.simple = Product.objects.create(
+            sku="OPT-STK-SIMPLE",
+            barcode="8901111111111",
+            name="Simple Frame",
+        )
+        cls.varied = Product.objects.create(
+            sku="OPT-STK-VARIED",
+            barcode="8902222222222",
+            name="Varied Frame",
+        )
+        cls.black = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Black",
+            sku="OPT-STK-VARIED-BLK",
+            barcode="8903333333333",
+            attributes={"color": "black"},
+        )
+        cls.gold = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Gold",
+            sku="OPT-STK-VARIED-GLD",
+            barcode="8904444444444",
+            attributes={"color": "gold"},
+        )
+        cls.new_product = Product.objects.create(
+            sku="OPT-STK-NEW", name="New Frame"
+        )
+        cls.other_product = Product.objects.create(
+            sku="OPT-STK-OTHER", name="Other Frame"
+        )
+        cls.other_variant = ProductVariant.objects.create(
+            product=cls.other_product,
+            name="Other Blue",
+            sku="OPT-STK-OTHER-BLU",
+            attributes={"color": "blue"},
+        )
+
+        cls.stock_a = BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.simple,
+            quantity_on_hand=5,
+            reorder_level=2,
+        )
+        cls.stock_b = BranchStock.objects.create(
+            branch=cls.branch_b,
+            product=cls.simple,
+            quantity_on_hand=2,
+            reorder_level=1,
+        )
+
+        cls.staff_a = User.objects.create_user(
+            "stock.staff.a@optico.local",
+            "StaffA@12345",
+            full_name="Stock Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_a = User.objects.create_user(
+            "stock.manager.a@optico.local",
+            "ManagerA@12345",
+            full_name="Stock Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "stock.admin@optico.local",
+            "Admin@12345",
+            full_name="Head Office Stock",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+
+    def entry_payload(self, **overrides):
+        payload = {
+            "product": self.simple.pk,
+            "entry_type": "stock_received",
+            "quantity": 3,
+            "reference": "PO-1001",
+            "note": "Synthetic receipt",
+            "idempotency_key": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_entry(self, payload):
+        return self.client.post("/api/stock/entries/", payload, format="json")
+
+    def snapshot(self):
+        return {
+            "stock": list(
+                BranchStock.objects.order_by("id").values_list(
+                    "id",
+                    "branch_id",
+                    "product_id",
+                    "variant_id",
+                    "quantity_on_hand",
+                )
+            ),
+            "movements": list(
+                StockMovement.objects.order_by("id").values_list(
+                    "id",
+                    "branch_id",
+                    "product_id",
+                    "variant_id",
+                    "entry_type",
+                    "quantity_added",
+                    "balance_after",
+                    "actor_id",
+                    "reference",
+                    "note",
+                    "idempotency_key",
+                )
+            ),
+        }
+
+    def test_opening_stock_creates_once_and_replay_does_not_add_again(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        payload = self.entry_payload(
+            product=self.new_product.pk,
+            branch="A",
+            entry_type="opening_stock",
+            quantity=7,
+            reference="OPEN-7",
+            note="Initial count",
+        )
+        response = self.post_entry(payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["entry_type"], "opening_stock")
+        self.assertEqual(response.data["quantity_added"], 7)
+        self.assertEqual(response.data["balance_after"], 7)
+        self.assertEqual(response.data["actor"], self.manager_a.email)
+        self.assertEqual(response.data["reference"], "OPEN-7")
+        self.assertIsNotNone(response.data["posted_at"])
+
+        stock = BranchStock.objects.get(
+            branch=self.branch_a,
+            product=self.new_product,
+            variant__isnull=True,
+        )
+        self.assertEqual(stock.quantity_on_hand, 7)
+        self.assertEqual(StockMovement.objects.count(), 1)
+
+        replay = self.post_entry(payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 7)
+        self.assertEqual(StockMovement.objects.count(), 1)
+
+    def test_stock_received_adds_three_to_five_and_leaves_other_branch_untouched(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        response = self.post_entry(
+            self.entry_payload(branch="A", quantity=3, reference="PO-3")
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["balance_after"], 8)
+        self.assertEqual(response.data["entry_type"], "stock_received")
+
+        self.stock_a.refresh_from_db()
+        self.stock_b.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 8)
+        self.assertEqual(self.stock_b.quantity_on_hand, 2)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.branch_id, self.branch_a.pk)
+        self.assertEqual(movement.quantity_added, 3)
+        self.assertEqual(movement.balance_after, 8)
+        self.assertEqual(movement.actor_id, self.manager_a.pk)
+
+    def test_barcode_lookup_and_variant_receipt_use_stable_variant_id(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        for query in (self.varied.name, self.varied.sku):
+            with self.subTest(query=query):
+                search = self.client.get(
+                    "/api/stock/items/", {"branch": "A", "q": query}
+                )
+                self.assertEqual(search.status_code, status.HTTP_200_OK, search.data)
+                self.assertEqual(search.data["products"][0]["id"], self.varied.pk)
+        lookup = self.client.get(
+            "/api/stock/items/", {"branch": "A", "q": self.black.barcode}
+        )
+        self.assertEqual(lookup.status_code, status.HTTP_200_OK, lookup.data)
+        self.assertEqual(len(lookup.data["products"]), 1)
+        found = lookup.data["products"][0]
+        self.assertEqual(found["id"], self.varied.pk)
+        self.assertTrue(found["has_variants"])
+        self.assertEqual(
+            [variant["id"] for variant in found["variants"]],
+            [self.black.pk, self.gold.pk],
+        )
+
+        response = self.post_entry(
+            self.entry_payload(
+                product=self.varied.pk,
+                variant=self.black.pk,
+                branch="A",
+                quantity=4,
+                reference="VAR-4",
+            )
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["variant"]["id"], self.black.pk)
+        self.assertIn("OPT-STK-VARIED-BLK", response.data["item"])
+
+        variant_stock = BranchStock.objects.get(
+            branch=self.branch_a, product=self.varied, variant=self.black
+        )
+        self.assertEqual(variant_stock.quantity_on_hand, 4)
+        self.assertFalse(
+            BranchStock.objects.filter(
+                branch=self.branch_a, product=self.varied, variant=self.gold
+            ).exists()
+        )
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.variant_id, self.black.pk)
+
+    def test_opening_stock_is_rejected_when_branch_item_is_already_established(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        response = self.post_entry(
+            self.entry_payload(
+                branch="A", entry_type="opening_stock", quantity=1
+            )
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("entry_type", response.data)
+        self.assertEqual(self.snapshot(), before)
+
+        first = self.post_entry(
+            self.entry_payload(
+                product=self.new_product.pk,
+                branch="A",
+                entry_type="opening_stock",
+                quantity=2,
+            )
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        after_first = self.snapshot()
+        second = self.post_entry(
+            self.entry_payload(
+                product=self.new_product.pk,
+                branch="A",
+                entry_type="opening_stock",
+                quantity=3,
+            )
+        )
+        self.assertEqual(second.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.snapshot(), after_first)
+
+    def test_invalid_quantities_are_rejected_without_writes(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        cases = [
+            {"quantity": 0},
+            {"quantity": -1},
+            {"quantity": 1.5},
+            {"quantity": "3.5"},
+            {"quantity": True},
+            {"quantity": ""},
+            {"quantity": None},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                payload = self.entry_payload(**case)
+                response = self.post_entry(payload)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("quantity", response.data)
+                self.assertEqual(self.snapshot(), before)
+        missing = self.entry_payload()
+        missing.pop("quantity")
+        response = self.post_entry(missing)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("quantity", response.data)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_invalid_product_variant_pairs_are_rejected_without_writes(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        cases = [
+            {"product": self.varied.pk},
+            {"product": self.simple.pk, "variant": self.black.pk},
+            {"product": self.varied.pk, "variant": self.other_variant.pk},
+            {"product": 999999},
+            {"product": self.varied.pk, "variant": 999999},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                response = self.post_entry(self.entry_payload(**case))
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_role_and_branch_permissions_are_enforced(self):
+        before = self.snapshot()
+
+        self.authenticate("stock.staff.a@optico.local", "StaffA@12345")
+        staff_write = self.post_entry(self.entry_payload())
+        self.assertEqual(staff_write.status_code, status.HTTP_403_FORBIDDEN)
+        staff_lookup = self.client.get(
+            "/api/stock/items/", {"branch": "B", "q": "Simple"}
+        )
+        self.assertEqual(staff_lookup.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        for override in ("B", str(self.branch_b.pk), "all"):
+            with self.subTest(override=override):
+                response = self.post_entry(
+                    self.entry_payload(branch=override)
+                )
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.snapshot(), before)
+
+        self.authenticate("stock.admin@optico.local", "Admin@12345")
+        no_branch = self.post_entry(self.entry_payload())
+        self.assertEqual(no_branch.status_code, status.HTTP_400_BAD_REQUEST)
+        inactive = self.post_entry(
+            self.entry_payload(branch=self.inactive_branch.code)
+        )
+        self.assertEqual(inactive.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.snapshot(), before)
+
+        approved = self.post_entry(
+            self.entry_payload(branch="B", quantity=3, reference="HQ-B")
+        )
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+        self.stock_b.refresh_from_db()
+        self.assertEqual(self.stock_b.quantity_on_hand, 5)
+        self.assertEqual(StockMovement.objects.count(), 1)
+
+    def test_conflicting_retry_identifier_is_rejected_without_another_post(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        key = str(uuid.uuid4())
+        first = self.post_entry(
+            self.entry_payload(idempotency_key=key, quantity=3)
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        after_first = self.snapshot()
+
+        different_quantity = self.post_entry(
+            self.entry_payload(idempotency_key=key, quantity=4)
+        )
+        self.assertEqual(different_quantity.status_code, 409)
+        self.assertEqual(self.snapshot(), after_first)
+
+        different_note = self.post_entry(
+            self.entry_payload(idempotency_key=key, note="Changed note")
+        )
+        self.assertEqual(different_note.status_code, 409)
+        self.assertEqual(self.snapshot(), after_first)
+
+        self.authenticate("stock.admin@optico.local", "Admin@12345")
+        different_actor = self.post_entry(
+            self.entry_payload(idempotency_key=key, branch="A")
+        )
+        self.assertEqual(different_actor.status_code, 409)
+        self.assertEqual(self.snapshot(), after_first)
+
+    def test_invalid_retry_identifier_is_rejected_without_writes(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        for key in ("", "not-a-uuid", "x" * 65):
+            with self.subTest(key=key):
+                response = self.post_entry(self.entry_payload(idempotency_key=key))
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("idempotency_key", response.data)
+                self.assertEqual(self.snapshot(), before)
+        missing = self.entry_payload()
+        missing.pop("idempotency_key")
+        response = self.post_entry(missing)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("idempotency_key", response.data)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_history_is_branch_scoped_and_contains_required_fields(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        from_a = self.post_entry(
+            self.entry_payload(branch="A", quantity=3, reference="PO-A")
+        )
+        self.assertEqual(from_a.status_code, status.HTTP_201_CREATED, from_a.data)
+
+        self.authenticate("stock.admin@optico.local", "Admin@12345")
+        from_b = self.post_entry(
+            self.entry_payload(branch="B", quantity=2, reference="PO-B")
+        )
+        self.assertEqual(from_b.status_code, status.HTTP_201_CREATED, from_b.data)
+
+        self.authenticate("stock.staff.a@optico.local", "StaffA@12345")
+        response = self.client.get("/api/stock/movements/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(len(response.data), 1)
+        row = response.data[0]
+        self.assertEqual(row["branch"]["code"], "A")
+        self.assertIn("OPT-STK-SIMPLE", row["item"])
+        self.assertEqual(row["entry_type"], "stock_received")
+        self.assertEqual(row["quantity_added"], 3)
+        self.assertEqual(row["actor"], self.manager_a.email)
+        self.assertIsNotNone(row["posted_at"])
+        self.assertEqual(row["reference"], "PO-A")
+
+        denied = self.client.get(
+            "/api/stock/movements/", {"branch": self.branch_b.code}
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate("stock.admin@optico.local", "Admin@12345")
+        all_branches = self.client.get(
+            "/api/stock/movements/", {"branch": "all"}
+        )
+        self.assertEqual(all_branches.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(all_branches.data), 2)
+        searched = self.client.get("/api/stock/movements/", {"q": "PO-B"})
+        self.assertEqual(len(searched.data), 1)
+        self.assertEqual(searched.data[0]["branch"]["code"], "B")
+        self.assertEqual(searched.data[0]["reference"], "PO-B")
+
+    def test_balance_endpoint_shows_current_and_proposed_balance(self):
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        existing = self.client.get(
+            "/api/stock/balance/",
+            {"branch": "A", "product": self.simple.pk, "quantity": 3},
+        )
+        self.assertEqual(existing.status_code, status.HTTP_200_OK, existing.data)
+        self.assertEqual(existing.data["current_quantity"], 5)
+        self.assertEqual(existing.data["quantity"], 3)
+        self.assertEqual(existing.data["proposed_balance"], 8)
+        self.assertFalse(existing.data["opening_stock_allowed"])
+
+        fresh = self.client.get(
+            "/api/stock/balance/",
+            {"branch": "A", "product": self.new_product.pk, "quantity": 2},
+        )
+        self.assertEqual(fresh.status_code, status.HTTP_200_OK, fresh.data)
+        self.assertEqual(fresh.data["current_quantity"], 0)
+        self.assertEqual(fresh.data["proposed_balance"], 2)
+        self.assertTrue(fresh.data["opening_stock_allowed"])
+
+        missing_variant = self.client.get(
+            "/api/stock/balance/", {"branch": "A", "product": self.varied.pk}
+        )
+        self.assertEqual(missing_variant.status_code, status.HTTP_400_BAD_REQUEST)
+
+        variant = self.client.get(
+            "/api/stock/balance/",
+            {
+                "branch": "A",
+                "product": self.varied.pk,
+                "variant": self.black.pk,
+                "quantity": 4,
+            },
+        )
+        self.assertEqual(variant.status_code, status.HTTP_200_OK, variant.data)
+        self.assertEqual(variant.data["variant"]["id"], self.black.pk)
+        self.assertEqual(variant.data["proposed_balance"], 4)
+
+    def test_legacy_product_stock_remains_visible_and_is_not_assigned_to_a_variant(self):
+        legacy = BranchStock.objects.create(
+            branch=self.branch_a,
+            product=self.varied,
+            quantity_on_hand=9,
+            reorder_level=3,
+        )
+        self.authenticate("stock.manager.a@optico.local", "ManagerA@12345")
+        lookup = self.client.get(
+            "/api/stock/items/", {"branch": "A", "q": self.varied.sku}
+        )
+        self.assertEqual(lookup.status_code, status.HTTP_200_OK, lookup.data)
+        item = lookup.data["products"][0]
+        self.assertEqual(item["legacy_stock"]["quantity_on_hand"], 9)
+        self.assertFalse(item["legacy_stock"]["selectable"])
+        self.assertEqual(
+            [variant["current_quantity"] for variant in item["variants"]], [0, 0]
+        )
+
+        response = self.post_entry(
+            self.entry_payload(
+                product=self.varied.pk,
+                variant=self.black.pk,
+                branch="A",
+                quantity=3,
+            )
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.quantity_on_hand, 9)
+        variant_stock = BranchStock.objects.get(
+            branch=self.branch_a, product=self.varied, variant=self.black
+        )
+        self.assertEqual(variant_stock.quantity_on_hand, 3)
+
+        stock_list = self.client.get("/api/stock/", {"branch": "A"})
+        self.assertEqual(stock_list.status_code, status.HTTP_200_OK, stock_list.data)
+        visible_legacy = [
+            row
+            for row in stock_list.data
+            if row["product"]["id"] == self.varied.pk and row["variant"] is None
+        ]
+        self.assertEqual(len(visible_legacy), 1)
+        self.assertEqual(visible_legacy[0]["quantity_on_hand"], 9)
+
+    def test_stock_rows_are_unique_per_exact_branch_item(self):
+        with self.assertRaises(Exception):
+            with transaction.atomic():
+                BranchStock.objects.create(
+                    branch=self.branch_a,
+                    product=self.simple,
+                    variant=None,
+                    quantity_on_hand=1,
+                )
+        BranchStock.objects.create(
+            branch=self.branch_a,
+            product=self.varied,
+            variant=self.black,
+            quantity_on_hand=1,
+        )
+        with self.assertRaises(Exception):
+            with transaction.atomic():
+                BranchStock.objects.create(
+                    branch=self.branch_a,
+                    product=self.varied,
+                    variant=self.black,
+                    quantity_on_hand=1,
+                )
+        BranchStock.objects.create(
+            branch=self.branch_a,
+            product=self.varied,
+            variant=self.gold,
+            quantity_on_hand=2,
+        )
+        self.assertEqual(
+            BranchStock.objects.filter(
+                branch=self.branch_a, product=self.varied, variant__isnull=False
+            ).count(),
+            2,
+        )

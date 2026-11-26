@@ -3,9 +3,18 @@
 The active branch always comes from the authenticated user's assignment.
 Staff-supplied branch overrides are rejected instead of silently honoured.
 """
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from .models import Branch, BranchStock
+
+
+def _find_branch(raw_branch):
+    raw = str(raw_branch).strip()
+    if raw.isdigit():
+        branch = Branch.objects.filter(pk=int(raw)).first()
+        if branch is not None:
+            return branch
+    return Branch.objects.filter(code__iexact=raw).first()
 
 
 def resolve_branch_filter(user, raw_branch):
@@ -45,3 +54,36 @@ def stock_queryset_for(user, raw_branch=None):
     if scope == "single":
         queryset = queryset.filter(branch_id=branch_id)
     return queryset
+
+
+def resolve_stock_branch_for_write(user, raw_branch):
+    """Resolve one active branch for a branch-owned stock write or lookup.
+
+    Branch users may only use their assigned branch. Super Admin must choose
+    an active branch explicitly because head office has no implicit branch.
+    """
+    if not user.is_authenticated:
+        raise PermissionDenied("Authentication is required.")
+
+    raw = "" if raw_branch is None else str(raw_branch).strip()
+    if not user.can_view_all_branches:
+        if raw.lower() == "all":
+            raise PermissionDenied("You may only access your assigned branch.")
+        branch = _find_branch(raw) if raw else None
+        if branch is not None and branch.pk != user.branch_id:
+            raise PermissionDenied("You may only access your assigned branch.")
+        branch = branch or Branch.objects.filter(pk=user.branch_id).first()
+        if branch is None:
+            raise PermissionDenied("Your account has no branch assignment.")
+        if not branch.is_active:
+            raise PermissionDenied("Your branch is not active.")
+        return branch
+
+    if not raw or raw.lower() == "all":
+        raise ValidationError({"branch": "Select a branch for this stock action."})
+    branch = _find_branch(raw)
+    if branch is None:
+        raise NotFound("Branch not found.")
+    if not branch.is_active:
+        raise PermissionDenied("The selected branch is not active.")
+    return branch

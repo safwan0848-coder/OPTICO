@@ -1,20 +1,38 @@
 from decimal import Decimal
 
 from django.db.models import Q, Sum
-from rest_framework import generics
-from rest_framework.exceptions import PermissionDenied
+from rest_framework import generics, serializers, status
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from .branch_access import stock_queryset_for
-from .models import Branch, Product
-from .permissions import IsSuperAdmin
+from .branch_access import (
+    resolve_branch_filter,
+    resolve_stock_branch_for_write,
+    stock_queryset_for,
+)
+from .models import (
+    Branch,
+    BranchStock,
+    ENTRY_TYPE_CHOICES,
+    Product,
+    ProductVariant,
+    StockMovement,
+)
+from .permissions import CanPostStockEntry, IsSuperAdmin
 from .serializers import (
     BranchSerializer,
-    OpticoTokenObtainPairSerializer,
+    PositiveWholeNumberField,
+    ProductVariantSerializer,
     ProductSerializer,
+    OpticoTokenObtainPairSerializer,
+    current_stock_quantity,
+    stock_is_established,
+    validate_stock_item,
+    StockEntrySerializer,
+    StockMovementSerializer,
     StockSerializer,
     UserSerializer,
 )
@@ -63,6 +81,250 @@ class StockDetailView(generics.RetrieveAPIView):
         # Detail access is always checked against the user's own branch;
         # a direct request for another branch's stock returns 404.
         return stock_queryset_for(self.request.user)
+
+
+def parse_positive_id(value, field):
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    if not text.isdigit() or int(text) <= 0:
+        raise ValidationError({field: "Provide a positive whole-number ID."})
+    return int(text)
+
+
+def product_summary(product, request=None):
+    image_url = ""
+    if product.image:
+        image_url = product.image.url
+        if request is not None:
+            image_url = request.build_absolute_uri(image_url)
+    return {
+        "id": product.pk,
+        "sku": product.sku,
+        "barcode": product.barcode,
+        "name": product.name,
+        "category": product.category,
+        "brand": product.brand,
+        "image": image_url,
+    }
+
+
+def variant_summary(variant, current_quantity=0):
+    return {
+        "id": variant.pk,
+        "sku": variant.sku,
+        "barcode": variant.barcode,
+        "name": variant.name,
+        "attributes": variant.attributes,
+        "is_active": variant.is_active,
+        "current_quantity": current_quantity,
+    }
+
+
+class StockItemLookupView(APIView):
+    """Catalog search augmented with balances for one authorized branch."""
+
+    def get(self, request):
+        branch = resolve_stock_branch_for_write(
+            request.user, request.query_params.get("branch")
+        )
+        query = (request.query_params.get("q") or "").strip()
+        if not query:
+            return Response(
+                {
+                    "branch": BranchSerializer(branch).data,
+                    "query": query,
+                    "products": [],
+                    "message": "Enter a product name, SKU, or barcode to search.",
+                }
+            )
+
+        products = list(
+            filter_products(
+                Product.objects.filter(is_active=True).prefetch_related("variants"),
+                request.query_params,
+            )[:20]
+        )
+        stock_rows = list(
+            BranchStock.objects.filter(branch=branch, product__in=products)
+        )
+        legacy_rows = {
+            row.product_id: row for row in stock_rows if row.variant_id is None
+        }
+        variant_rows = {
+            row.variant_id: row for row in stock_rows if row.variant_id is not None
+        }
+
+        results = []
+        for product in products:
+            has_variants = product.variants.exists()
+            product_rows = [
+                row for row in stock_rows if row.product_id == product.pk
+            ]
+            item = {
+                **product_summary(product, request),
+                "has_variants": has_variants,
+                "stock_on_hand": sum(row.quantity_on_hand for row in product_rows),
+                "variants": [],
+                "product_item": None,
+                "legacy_stock": None,
+            }
+            legacy = legacy_rows.get(product.pk)
+            if legacy is not None:
+                item["legacy_stock"] = {
+                    "stock_id": legacy.pk,
+                    "quantity_on_hand": legacy.quantity_on_hand,
+                    "selectable": not has_variants,
+                    "note": (
+                        "Unassigned product-level stock; not selectable for a variant."
+                        if has_variants
+                        else ""
+                    ),
+                }
+            if has_variants:
+                item["variants"] = [
+                    {
+                        **variant_summary(
+                            variant,
+                            variant_rows.get(variant.pk).quantity_on_hand
+                            if variant.pk in variant_rows
+                            else 0,
+                        ),
+                        "selectable": variant.is_active,
+                    }
+                    for variant in product.variants.all()
+                ]
+            else:
+                item["product_item"] = {
+                    "variant": None,
+                    "current_quantity": (
+                        legacy.quantity_on_hand if legacy is not None else 0
+                    ),
+                }
+            results.append(item)
+
+        return Response(
+            {
+                "branch": BranchSerializer(branch).data,
+                "query": query,
+                "products": results,
+            }
+        )
+
+
+class StockBalanceView(APIView):
+    """Current and proposed balance for one exact branch item."""
+
+    def get(self, request):
+        branch = resolve_stock_branch_for_write(
+            request.user, request.query_params.get("branch")
+        )
+        product_id = parse_positive_id(request.query_params.get("product"), "product")
+        if product_id is None:
+            raise ValidationError({"product": "Select a product."})
+        product = Product.objects.filter(pk=product_id).first()
+        if product is None:
+            raise ValidationError({"product": "Product not found."})
+
+        variant_id = parse_positive_id(request.query_params.get("variant"), "variant")
+        variant = (
+            ProductVariant.objects.filter(pk=variant_id).first()
+            if variant_id is not None
+            else None
+        )
+        if variant_id is not None and variant is None:
+            raise ValidationError({"variant": "Variant not found."})
+        variant = validate_stock_item(product, variant)
+
+        raw_quantity = request.query_params.get("quantity")
+        if raw_quantity in (None, ""):
+            quantity = 1
+        else:
+            quantity = PositiveWholeNumberField(min_value=1).to_internal_value(
+                raw_quantity
+            )
+        current = current_stock_quantity(branch, product, variant)
+        return Response(
+            {
+                "branch": BranchSerializer(branch).data,
+                "product": product_summary(product, request),
+                "variant": (
+                    ProductVariantSerializer(variant).data if variant else None
+                ),
+                "entry_types": [
+                    {"value": value, "label": label}
+                    for value, label in ENTRY_TYPE_CHOICES
+                ],
+                "current_quantity": current,
+                "quantity": quantity,
+                "proposed_balance": current + quantity,
+                "opening_stock_allowed": not stock_is_established(
+                    branch, product, variant
+                ),
+            }
+        )
+
+
+class StockEntryView(APIView):
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request):
+        serializer = StockEntrySerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        movement, replayed = serializer.save()
+        payload = dict(
+            StockMovementSerializer(movement, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class StockMovementHistoryView(generics.ListAPIView):
+    serializer_class = StockMovementSerializer
+
+    def get_queryset(self):
+        params = self.request.query_params
+        scope, branch_id = resolve_branch_filter(
+            self.request.user, params.get("branch")
+        )
+        queryset = StockMovement.objects.select_related(
+            "branch", "product", "variant", "actor"
+        )
+        if scope == "single":
+            queryset = queryset.filter(branch_id=branch_id)
+
+        entry_type = (params.get("entry_type") or "").strip()
+        if entry_type:
+            queryset = queryset.filter(entry_type=entry_type)
+
+        product_id = parse_positive_id(params.get("product"), "product")
+        if product_id is not None:
+            queryset = queryset.filter(product_id=product_id)
+
+        variant_id = parse_positive_id(params.get("variant"), "variant")
+        if variant_id is not None:
+            queryset = queryset.filter(variant_id=variant_id)
+
+        query = (params.get("q") or "").strip()
+        if query:
+            queryset = queryset.filter(
+                Q(product__name__icontains=query)
+                | Q(product__sku__icontains=query)
+                | Q(product__barcode__icontains=query)
+                | Q(variant__name__icontains=query)
+                | Q(variant__sku__icontains=query)
+                | Q(variant__barcode__icontains=query)
+                | Q(reference__icontains=query)
+                | Q(note__icontains=query)
+            )
+        return queryset.order_by("-posted_at", "-id")
 
 
 def product_queryset_for(user):

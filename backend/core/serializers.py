@@ -9,13 +9,138 @@ from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from .models import Branch, BranchStock, Product, ProductImage, ProductVariant, User
+from .branch_access import resolve_stock_branch_for_write
+from .models import (
+    Branch,
+    BranchStock,
+    ENTRY_OPENING,
+    ENTRY_RECEIVED,
+    ENTRY_TYPE_CHOICES,
+    Product,
+    ProductImage,
+    ProductVariant,
+    StockMovement,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 
 _MISSING = object()
+
+
+class StockConflict(APIException):
+    status_code = 409
+    default_detail = "This retry identifier was already used for different details."
+    default_code = "idempotency_conflict"
+
+
+class PositiveWholeNumberField(serializers.IntegerField):
+    """An integer field that rejects booleans and fractional input."""
+
+    def to_internal_value(self, data):
+        if isinstance(data, bool):
+            self.fail("invalid")
+        if isinstance(data, str):
+            text = data.strip()
+            if not text.isdigit():
+                self.fail("invalid")
+            data = text
+        elif isinstance(data, float):
+            if not data.is_integer():
+                self.fail("invalid")
+            data = int(data)
+        elif isinstance(data, Decimal):
+            if data != data.to_integral_value():
+                self.fail("invalid")
+            data = int(data)
+        return super().to_internal_value(data)
+
+
+def validate_stock_item(product, variant):
+    """Return the item variant, enforcing the product/variant contract."""
+    if not product.is_active:
+        raise serializers.ValidationError(
+            {"product": "This product is inactive and cannot receive stock."}
+        )
+    if product.variants.exists():
+        if variant is None:
+            raise serializers.ValidationError(
+                {"variant": "Select the exact variant for this product."}
+            )
+        if variant.product_id != product.pk:
+            raise serializers.ValidationError(
+                {"variant": "This variant does not belong to the selected product."}
+            )
+        if not variant.is_active:
+            raise serializers.ValidationError(
+                {"variant": "This variant is inactive and cannot receive stock."}
+            )
+        return variant
+    if variant is not None:
+        raise serializers.ValidationError(
+            {"variant": "This product has no variants; omit the variant."}
+        )
+    return None
+
+
+def current_stock_quantity(branch, product, variant):
+    row = BranchStock.objects.filter(
+        branch=branch, product=product, variant=variant
+    ).first()
+    return row.quantity_on_hand if row else 0
+
+
+def stock_is_established(branch, product, variant):
+    item = {"branch": branch, "product": product, "variant": variant}
+    return (
+        BranchStock.objects.filter(**item).exists()
+        or StockMovement.objects.filter(**item).exists()
+    )
+
+
+def locked_stock_row(branch, product, variant):
+    return BranchStock.objects.select_for_update(of=("self",)).filter(
+        branch=branch, product=product, variant=variant
+    ).first()
+
+
+def stock_entry_fingerprint(
+    branch, product, variant, entry_type, quantity, reference, note, actor
+):
+    return {
+        "branch_id": branch.pk,
+        "product_id": product.pk,
+        "variant_id": variant.pk if variant else None,
+        "entry_type": entry_type,
+        "quantity": quantity,
+        "reference": (reference or "").strip(),
+        "note": (note or "").strip(),
+        "actor_id": actor.pk,
+    }
+
+
+def movement_fingerprint(movement):
+    return {
+        "branch_id": movement.branch_id,
+        "product_id": movement.product_id,
+        "variant_id": movement.variant_id,
+        "entry_type": movement.entry_type,
+        "quantity": movement.quantity_added,
+        "reference": (movement.reference or "").strip(),
+        "note": (movement.note or "").strip(),
+        "actor_id": movement.actor_id,
+    }
+
+
+def replay_or_conflict(movement, expected):
+    if movement_fingerprint(movement) != expected:
+        raise StockConflict(
+            "This retry identifier was already used for a different stock entry."
+        )
+    return movement
 
 
 def parse_variant_id(value):
@@ -734,6 +859,8 @@ class UserSerializer(serializers.ModelSerializer):
 class StockSerializer(serializers.ModelSerializer):
     branch = BranchSerializer(read_only=True)
     product = ProductSerializer(read_only=True)
+    variant = ProductVariantSerializer(read_only=True)
+    item_label = serializers.SerializerMethodField()
 
     class Meta:
         model = BranchStock
@@ -741,10 +868,174 @@ class StockSerializer(serializers.ModelSerializer):
             "id",
             "branch",
             "product",
+            "variant",
+            "item_label",
             "quantity_on_hand",
             "reorder_level",
             "updated_at",
         ]
+
+    def get_item_label(self, obj):
+        return obj.variant.sku if obj.variant_id else obj.product.sku
+
+
+class StockMovementSerializer(serializers.ModelSerializer):
+    branch = BranchSerializer(read_only=True)
+    product = ProductSerializer(read_only=True)
+    variant = ProductVariantSerializer(read_only=True)
+    item = serializers.CharField(source="item_label", read_only=True)
+    entry_type_label = serializers.SerializerMethodField()
+    actor = serializers.CharField(source="actor.email", read_only=True)
+    actor_name = serializers.CharField(source="actor.full_name", read_only=True)
+
+    class Meta:
+        model = StockMovement
+        fields = [
+            "id",
+            "branch",
+            "product",
+            "variant",
+            "item",
+            "entry_type",
+            "entry_type_label",
+            "quantity_added",
+            "balance_after",
+            "actor",
+            "actor_name",
+            "posted_at",
+            "reference",
+            "note",
+            "idempotency_key",
+        ]
+
+    def get_entry_type_label(self, obj):
+        return obj.get_entry_type_display()
+
+
+class StockEntrySerializer(serializers.Serializer):
+    """Validate and atomically post one branch stock entry."""
+
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    entry_type = serializers.ChoiceField(choices=ENTRY_TYPE_CHOICES)
+    quantity = PositiveWholeNumberField(min_value=1)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    idempotency_key = serializers.CharField(max_length=64)
+
+    def validate_idempotency_key(self, value):
+        text = value.strip()
+        try:
+            parsed = uuid.UUID(text)
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise serializers.ValidationError(
+                "Provide a UUID retry identifier."
+            ) from exc
+        return str(parsed)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        branch = resolve_stock_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        variant = validate_stock_item(attrs["product"], attrs.get("variant"))
+        attrs["branch"] = branch
+        attrs["variant"] = variant
+        attrs["reference"] = (attrs.get("reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        return attrs
+
+    def create(self, validated_data):
+        branch = validated_data["branch"]
+        product = validated_data["product"]
+        variant = validated_data["variant"]
+        quantity = validated_data["quantity"]
+        actor = self.context["request"].user
+        key = validated_data["idempotency_key"]
+        expected = stock_entry_fingerprint(
+            branch,
+            product,
+            variant,
+            validated_data["entry_type"],
+            quantity,
+            validated_data["reference"],
+            validated_data["note"],
+            actor,
+        )
+
+        with transaction.atomic():
+            existing = StockMovement.objects.select_for_update().filter(
+                idempotency_key=key
+            ).first()
+            if existing is not None:
+                return replay_or_conflict(existing, expected), True
+
+            for attempt in range(2):
+                try:
+                    with transaction.atomic():
+                        if (
+                            validated_data["entry_type"] == ENTRY_OPENING
+                            and stock_is_established(branch, product, variant)
+                        ):
+                            raise serializers.ValidationError(
+                                {
+                                    "entry_type": (
+                                        "Opening Stock is only allowed before stock "
+                                        "is established for this branch item. Use "
+                                        "Stock Received instead."
+                                    )
+                                }
+                            )
+                        stock = locked_stock_row(branch, product, variant)
+                        if stock is None:
+                            stock = BranchStock.objects.create(
+                                branch=branch,
+                                product=product,
+                                variant=variant,
+                                quantity_on_hand=0,
+                            )
+                            stock = BranchStock.objects.select_for_update().get(
+                                pk=stock.pk
+                            )
+                        balance = stock.quantity_on_hand + quantity
+                        stock.quantity_on_hand = balance
+                        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+                        movement = StockMovement.objects.create(
+                            branch=branch,
+                            product=product,
+                            variant=variant,
+                            entry_type=validated_data["entry_type"],
+                            quantity_added=quantity,
+                            balance_after=balance,
+                            reference=validated_data["reference"],
+                            note=validated_data["note"],
+                            actor=actor,
+                            idempotency_key=key,
+                        )
+                    return movement, False
+                except IntegrityError as exc:
+                    existing = StockMovement.objects.select_for_update().filter(
+                        idempotency_key=key
+                    ).first()
+                    if existing is not None:
+                        return replay_or_conflict(existing, expected), True
+                    if attempt == 0:
+                        continue
+                    raise serializers.ValidationError(
+                        {"detail": "Stock changed concurrently; please retry."}
+                    ) from exc
 
 
 class OpticoTokenObtainPairSerializer(TokenObtainPairSerializer):

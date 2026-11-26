@@ -1,7 +1,15 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 
-from .models import Branch, BranchStock, Product, ProductImage, ProductVariant, User
+from .models import (
+    Branch,
+    BranchStock,
+    Product,
+    ProductImage,
+    ProductVariant,
+    StockMovement,
+    User,
+)
 
 
 @admin.register(Branch)
@@ -57,6 +65,36 @@ class ProductImageAdmin(admin.ModelAdmin):
 
 @admin.register(BranchStock)
 class BranchStockAdmin(admin.ModelAdmin):
-    list_display = ("branch", "product", "quantity_on_hand", "reorder_level")
+    list_display = (
+        "branch",
+        "product",
+        "variant",
+        "quantity_on_hand",
+        "reorder_level",
+    )
     list_filter = ("branch",)
-    search_fields = ("product__sku", "product__name")
+    search_fields = ("product__sku", "product__name", "variant__sku")
+
+
+@admin.register(StockMovement)
+class StockMovementAdmin(admin.ModelAdmin):
+    list_display = (
+        "posted_at",
+        "branch",
+        "product",
+        "variant",
+        "entry_type",
+        "quantity_added",
+        "balance_after",
+        "actor",
+        "reference",
+    )
+    list_filter = ("branch", "entry_type")
+    search_fields = (
+        "product__sku",
+        "product__name",
+        "variant__sku",
+        "reference",
+        "actor__email",
+    )
+    readonly_fields = ("posted_at", "idempotency_key")
