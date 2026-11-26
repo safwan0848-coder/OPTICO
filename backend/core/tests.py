@@ -1,7 +1,14 @@
 """Milestone 1 acceptance checks for JWT login and branch-wise stock visibility."""
 from decimal import Decimal
+from io import BytesIO
+import json
+import tempfile
+from unittest.mock import patch
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from django.test.utils import override_settings
+from PIL import Image
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -9,6 +16,8 @@ from .models import (
     Branch,
     BranchStock,
     Product,
+    ProductImage,
+    ProductVariant,
     User,
     ROLE_MANAGER,
     ROLE_STAFF,
@@ -190,3 +199,834 @@ class ModelConstraintTests(TestCase):
             BranchStock.objects.create(
                 branch=branch, product=product, quantity_on_hand=2
             )
+
+
+class ProductCatalogApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="A", name="Branch A")
+        cls.branch_b = Branch.objects.create(code="B", name="Branch B")
+        cls.product = Product.objects.create(
+            sku="OPT-FRAME-001",
+            barcode="8900000000011",
+            name="Ray-Ban Clubmaster",
+            category="Frames",
+            brand="Ray-Ban",
+            sell_price=Decimal("4990.00"),
+            gst_rate=Decimal("18.00"),
+        )
+        cls.stock_a = BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.product,
+            quantity_on_hand=5,
+            reorder_level=2,
+        )
+        cls.stock_b = BranchStock.objects.create(
+            branch=cls.branch_b,
+            product=cls.product,
+            quantity_on_hand=3,
+            reorder_level=2,
+        )
+        cls.staff = User.objects.create_user(
+            "staff.a@optico.local",
+            "StaffA@12345",
+            full_name="A Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager = User.objects.create_user(
+            "manager.a@optico.local",
+            "ManagerA@12345",
+            full_name="A Manager",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "admin@optico.local",
+            "Admin@12345",
+            full_name="Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+
+    def product_payload(self, **overrides):
+        payload = {
+            "sku": "OPT-LENS-002",
+            "barcode": "8900000000028",
+            "name": "Essilor Crizal Lens",
+            "category": "Lenses",
+            "brand": "Essilor",
+            "sell_price": "1250.00",
+            "gst_rate": "18.00",
+            "is_active": True,
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_catalog_requires_authentication(self):
+        response = self.client.get("/api/products/")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_staff_can_list_shared_catalog_with_own_branch_stock(self):
+        self.authenticate("staff.a@optico.local", "StaffA@12345")
+        response = self.client.get("/api/products/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(len(response.data), 1)
+        row = response.data[0]
+        self.assertEqual(row["sku"], "OPT-FRAME-001")
+        self.assertEqual(row["barcode"], "8900000000011")
+        self.assertEqual(row["stock_on_hand"], 5)
+        self.assertEqual(row["name"], "Ray-Ban Clubmaster")
+
+    def test_super_admin_sees_combined_stock_on_hand(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        response = self.client.get("/api/products/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data[0]["stock_on_hand"], 8)
+
+    def test_search_by_name_sku_barcode_and_brand(self):
+        self.authenticate("staff.a@optico.local", "StaffA@12345")
+        for query in ("Clubmaster", "opt-frame-001", "8900000000011", "ray-ban"):
+            with self.subTest(query=query):
+                response = self.client.get("/api/products/", {"q": query})
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assertEqual(len(response.data), 1)
+                self.assertEqual(response.data[0]["id"], self.product.pk)
+
+    def test_search_filters_and_no_results(self):
+        self.authenticate("staff.a@optico.local", "StaffA@12345")
+        filters = [
+            {"category": "Frames"},
+            {"brand": "ray-ban"},
+            {"status": "active"},
+        ]
+        for params in filters:
+            with self.subTest(params=params):
+                response = self.client.get("/api/products/", params)
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assertEqual(len(response.data), 1)
+
+        empty = self.client.get("/api/products/", {"q": "does-not-exist"})
+        self.assertEqual(empty.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty.data, [])
+
+    def test_staff_and_manager_cannot_create_products(self):
+        for email, password in (
+            ("staff.a@optico.local", "StaffA@12345"),
+            ("manager.a@optico.local", "ManagerA@12345"),
+        ):
+            with self.subTest(email=email):
+                self.authenticate(email, password)
+                response = self.client.post(
+                    "/api/products/", self.product_payload(), format="json"
+                )
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Product.objects.count(), 1)
+
+    def test_super_admin_can_create_product(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        response = self.client.post(
+            "/api/products/", self.product_payload(), format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["sku"], "OPT-LENS-002")
+        self.assertEqual(response.data["barcode"], "8900000000028")
+        self.assertEqual(response.data["stock_on_hand"], 0)
+
+        listing = self.client.get("/api/products/")
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(listing.data), 2)
+        self.assertIn("OPT-LENS-002", [row["sku"] for row in listing.data])
+
+    def test_duplicate_sku_is_rejected_case_insensitively(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        response = self.client.post(
+            "/api/products/",
+            self.product_payload(sku="opt-frame-001", barcode=""),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("sku", response.data)
+
+    def test_duplicate_barcode_is_rejected(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        response = self.client.post(
+            "/api/products/",
+            self.product_payload(barcode="8900000000011"),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("barcode", response.data)
+
+    def test_blank_barcode_can_be_used_more_than_once(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        first = self.client.post(
+            "/api/products/", self.product_payload(barcode=""), format="json"
+        )
+        second = self.client.post(
+            "/api/products/",
+            self.product_payload(sku="OPT-LENS-003", barcode=""),
+            format="json",
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
+        self.assertIsNone(first.data["barcode"])
+
+    def test_super_admin_can_edit_product_without_changing_stock(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        response = self.client.patch(
+            f"/api/products/{self.product.pk}/",
+            {
+                "name": "Ray-Ban Clubmaster Classic",
+                "sell_price": "5250.00",
+                "quantity_on_hand": 999,
+                "stock_on_hand": 999,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.product.refresh_from_db()
+        self.stock_a.refresh_from_db()
+        self.stock_b.refresh_from_db()
+        self.assertEqual(self.product.name, "Ray-Ban Clubmaster Classic")
+        self.assertEqual(self.product.sell_price, Decimal("5250.00"))
+        self.assertEqual(self.stock_a.quantity_on_hand, 5)
+        self.assertEqual(self.stock_b.quantity_on_hand, 3)
+        self.assertEqual(response.data["stock_on_hand"], 8)
+
+    def test_staff_cannot_edit_product(self):
+        self.authenticate("staff.a@optico.local", "StaffA@12345")
+        response = self.client.patch(
+            f"/api/products/{self.product.pk}/",
+            {"name": "Unauthorized rename"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.name, "Ray-Ban Clubmaster")
+
+    def test_invalid_gst_is_rejected(self):
+        self.authenticate("admin@optico.local", "Admin@12345")
+        response = self.client.post(
+            "/api/products/", self.product_payload(gst_rate="150.00"), format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("gst_rate", response.data)
+
+    def test_facets_are_scoped_and_include_catalog_stats(self):
+        self.authenticate("staff.a@optico.local", "StaffA@12345")
+        response = self.client.get("/api/products/facets/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["categories"], ["Frames"])
+        self.assertEqual(response.data["brands"], ["Ray-Ban"])
+        self.assertEqual(
+            response.data["stats"],
+            {
+                "total": 1,
+                "active": 1,
+                "in_stock": 1,
+                "catalog_value": "24950.00",
+            },
+        )
+
+        self.authenticate("admin@optico.local", "Admin@12345")
+        admin_response = self.client.get("/api/products/facets/")
+        self.assertEqual(admin_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(admin_response.data["stats"]["catalog_value"], "39920.00")
+
+
+class ProductMediaAndVariantApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch = Branch.objects.create(code="A", name="Branch A")
+        cls.staff = User.objects.create_user(
+            "image.staff@optico.local",
+            "StaffA@12345",
+            full_name="Image Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch,
+        )
+        cls.admin = User.objects.create_superuser(
+            "image.admin@optico.local",
+            "Admin@12345",
+            full_name="Image Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def setUp(self):
+        self.temp_media = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_media.cleanup)
+        override = override_settings(MEDIA_ROOT=self.temp_media.name)
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    @staticmethod
+    def png_upload(name="product.png", size=(16, 12)):
+        output = BytesIO()
+        Image.new("RGB", size, color=(14, 99, 152)).save(output, format="PNG")
+        return SimpleUploadedFile(name, output.getvalue(), content_type="image/png")
+
+    def payload(self, **overrides):
+        data = {
+            "name": "Variant Frame",
+            "sku": "VARIANT-FRAME",
+            "barcode": "9900000000001",
+            "category": "Frames",
+            "brand": "Optico Demo",
+            "sell_price": "1250.00",
+            "gst_rate": "5.00",
+            "is_active": "true",
+        }
+        data.update(overrides)
+        return data
+
+    def test_upload_persists_and_is_served_from_media_url(self):
+        self.authenticate(self.admin)
+        response = self.client.post(
+            "/api/products/",
+            self.payload(image=self.png_upload()),
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        product = Product.objects.get(pk=response.data["id"])
+        self.assertTrue(product.image.name.startswith("catalog/products/"))
+        self.assertNotIn("product.png", product.image.name)
+        self.assertTrue(product.image.storage.exists(product.image.name))
+        with product.image.open("rb") as saved:
+            self.assertTrue(saved.read().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIn("/media/catalog/products/", response.data["image"])
+
+    def test_product_gallery_upload_persists_up_to_four_product_images(self):
+        self.authenticate(self.admin)
+        response = self.client.post(
+            "/api/products/",
+            self.payload(
+                images=[
+                    self.png_upload(f"catalog-{index}.png", size=(16 + index, 12))
+                    for index in range(4)
+                ]
+            ),
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(len(response.data["gallery"]), 4)
+        self.assertTrue(response.data["gallery"][0]["is_primary"])
+        self.assertFalse(response.data["gallery"][1]["is_primary"])
+        self.assertEqual(ProductImage.objects.filter(product_id=response.data["id"]).count(), 3)
+        self.assertTrue(all("/media/catalog/products/" in image["url"] for image in response.data["gallery"]))
+
+        too_many = self.client.post(
+            "/api/products/",
+            self.payload(
+                sku="TOO-MANY-IMAGES",
+                barcode="",
+                images=[
+                    self.png_upload(f"extra-{index}.png")
+                    for index in range(5)
+                ],
+            ),
+            format="multipart",
+        )
+        self.assertEqual(too_many.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("images", too_many.data)
+
+    def test_image_validation_rejects_empty_oversized_corrupt_and_renamed_files(self):
+        self.authenticate(self.admin)
+        invalid = [
+            SimpleUploadedFile("empty.png", b"", content_type="image/png"),
+            SimpleUploadedFile(
+                "large.png",
+                b"x" * (5 * 1024 * 1024 + 1),
+                content_type="image/png",
+            ),
+            SimpleUploadedFile("corrupt.png", b"not really png", content_type="image/png"),
+            SimpleUploadedFile("renamed.jpg", b"plain text", content_type="image/jpeg"),
+            SimpleUploadedFile("vector.svg", b"<svg/>", content_type="image/svg+xml"),
+        ]
+        for index, upload in enumerate(invalid):
+            with self.subTest(filename=upload.name):
+                response = self.client.post(
+                    "/api/products/",
+                    self.payload(
+                        sku=f"BAD-IMAGE-{index}",
+                        barcode="",
+                        image=upload,
+                    ),
+                    format="multipart",
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST, response.data
+                )
+                self.assertIn("image", response.data)
+        self.assertFalse(Product.objects.exists())
+
+    def test_variant_create_search_and_atomic_row_validation(self):
+        self.authenticate(self.admin)
+        variants = [
+            {
+                "name": "Tortoise / 50-22",
+                "sku": "VARIANT-FRAME-TOR-50",
+                "barcode": "9900000000002",
+                "attributes": {"color": "Tortoise", "eye_size": "50"},
+                "sell_price": "1250.00",
+                "gst_rate": "5.00",
+            },
+            {
+                "name": "Matte Navy / 52-20",
+                "sku": "VARIANT-FRAME-NAV-52",
+                "barcode": "9900000000003",
+                "attributes": {"color": "Matte Navy", "eye_size": "52"},
+                "sell_price": "1299.00",
+                "gst_rate": "5.00",
+            },
+        ]
+        response = self.client.post(
+            "/api/products/",
+            self.payload(variants=__import__("json").dumps(variants)),
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        product_id = response.data["id"]
+        detail = self.client.get(f"/api/products/{product_id}/")
+        self.assertEqual(len(detail.data["saved_variants"]), 2)
+        search = self.client.get("/api/products/", {"q": "9900000000003"})
+        self.assertEqual([item["id"] for item in search.data], [product_id])
+
+        invalid = [
+            variants[0],
+            {**variants[1], "sku": "VARIANT-FRAME-OTHER", "attributes": variants[0]["attributes"]},
+        ]
+        failed = self.client.post(
+            "/api/products/",
+            self.payload(sku="INVALID-PARENT", barcode="", variants=__import__("json").dumps(invalid)),
+            format="multipart",
+        )
+        self.assertEqual(failed.status_code, status.HTTP_400_BAD_REQUEST, failed.data)
+        self.assertIn("variants", failed.data)
+        self.assertFalse(Product.objects.filter(sku="INVALID-PARENT").exists())
+
+    def test_zero_variants_and_duplicate_variant_identifiers_are_rejected(self):
+        self.authenticate(self.admin)
+        for sku, variants in (
+            ("EMPTY-VARIANTS", []),
+            (
+                "DUPLICATE-VARIANTS",
+                [
+                    {
+                        "name": "Black",
+                        "sku": "DUP-VAR-1",
+                        "barcode": "9900000000091",
+                        "attributes": {"color": "Black"},
+                    },
+                    {
+                        "name": "Blue",
+                        "sku": "DUP-VAR-1",
+                        "barcode": "9900000000091",
+                        "attributes": {"color": "Blue"},
+                    },
+                ],
+            ),
+        ):
+            response = self.client.post(
+                "/api/products/",
+                self.payload(sku=sku, barcode="", variants=__import__("json").dumps(variants)),
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Product.objects.exists())
+
+    def test_edit_keeps_image_without_reupload_and_replaces_or_removes_it(self):
+        self.authenticate(self.admin)
+        created = self.client.post(
+            "/api/products/",
+            self.payload(image=self.png_upload()),
+            format="multipart",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        product_id = created.data["id"]
+        old_name = Product.objects.get(pk=product_id).image.name
+        unchanged = self.client.patch(
+            f"/api/products/{product_id}/",
+            {"name": "Updated without image change"},
+            format="json",
+        )
+        self.assertEqual(unchanged.status_code, status.HTTP_200_OK)
+        self.assertEqual(Product.objects.get(pk=product_id).image.name, old_name)
+        self.assertTrue(self.client.get(unchanged.data["image"]).content)
+
+        rejected = self.client.patch(
+            f"/api/products/{product_id}/",
+            {
+                "name": "Must not persist",
+                "image": SimpleUploadedFile(
+                    "bad.png", b"not an image", content_type="image/png"
+                ),
+            },
+            format="multipart",
+        )
+        self.assertEqual(rejected.status_code, status.HTTP_400_BAD_REQUEST)
+        saved_after_rejection = Product.objects.get(pk=product_id)
+        self.assertEqual(saved_after_rejection.name, "Updated without image change")
+        self.assertEqual(saved_after_rejection.image.name, old_name)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            replaced = self.client.patch(
+                f"/api/products/{product_id}/",
+                {"image": self.png_upload("replacement.png", size=(20, 20))},
+                format="multipart",
+            )
+        self.assertEqual(replaced.status_code, status.HTTP_200_OK, replaced.data)
+        product = Product.objects.get(pk=product_id)
+        self.assertNotEqual(product.image.name, old_name)
+        self.assertFalse(product.image.storage.exists(old_name))
+        replacement_name = product.image.name
+        with product.image.open("rb") as saved:
+            self.assertTrue(saved.read().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        with self.captureOnCommitCallbacks(execute=True):
+            removed = self.client.patch(
+                f"/api/products/{product_id}/",
+                {"remove_image": "true"},
+                format="multipart",
+            )
+        self.assertEqual(removed.status_code, status.HTTP_200_OK, removed.data)
+        self.assertFalse(removed.data["image"])
+        self.assertFalse(product.image.storage.exists(replacement_name))
+
+    def test_staff_cannot_upload_replace_or_remove_images(self):
+        product = Product.objects.create(sku="STAFF-IMAGE", name="Protected image")
+        self.authenticate(self.staff)
+        upload = self.client.patch(
+            f"/api/products/{product.pk}/",
+            {"image": self.png_upload()},
+            format="multipart",
+        )
+        removal = self.client.patch(
+            f"/api/products/{product.pk}/",
+            {"remove_image": "true"},
+            format="multipart",
+        )
+        self.assertEqual(upload.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(removal.status_code, status.HTTP_403_FORBIDDEN)
+        product.refresh_from_db()
+        self.assertFalse(product.image)
+
+
+class ProductVariantPersistenceTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="A", name="Branch A")
+        cls.branch_b = Branch.objects.create(code="B", name="Branch B")
+        cls.admin = User.objects.create_superuser(
+            "stable.admin@optico.local",
+            "Admin@12345",
+            full_name="Stability Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.staff = User.objects.create_user(
+            "stable.staff@optico.local",
+            "StaffA@12345",
+            full_name="Stability Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+
+    def setUp(self):
+        self.temp_media = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_media.cleanup)
+        override = override_settings(MEDIA_ROOT=self.temp_media.name)
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    @staticmethod
+    def png_upload(name="product.png", size=(16, 12)):
+        output = BytesIO()
+        Image.new("RGB", size, color=(22, 108, 164)).save(output, format="PNG")
+        return SimpleUploadedFile(name, output.getvalue(), content_type="image/png")
+
+    def create_product(self, sku, barcode_prefix, name="Stability frame"):
+        self.authenticate(self.admin)
+        variants = [
+            {
+                "name": "Black / 50",
+                "sku": f"{sku}-BLK50",
+                "barcode": f"{barcode_prefix}0001",
+                "attributes": {"color": "Black", "size": "50"},
+                "sell_price": "1250.00",
+                "gst_rate": "5.00",
+            },
+            {
+                "name": "Navy / 52",
+                "sku": f"{sku}-NAV52",
+                "barcode": f"{barcode_prefix}0002",
+                "attributes": {"color": "Navy", "size": "52"},
+                "sell_price": "1299.00",
+                "gst_rate": "5.00",
+            },
+        ]
+        created = self.client.post(
+            "/api/products/",
+            {
+                "name": name,
+                "sku": sku,
+                "barcode": f"{barcode_prefix}0000",
+                "category": "Frames",
+                "brand": "Synthetic QA",
+                "sell_price": "1250.00",
+                "gst_rate": "5.00",
+                "images": [
+                    self.png_upload(f"{sku}-one.png"),
+                    self.png_upload(f"{sku}-two.png", size=(18, 14)),
+                ],
+                "variants": json.dumps(variants),
+            },
+            format="multipart",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        product_id = created.data["id"]
+        product = Product.objects.get(pk=product_id)
+        BranchStock.objects.create(
+            branch=self.branch_a,
+            product=product,
+            quantity_on_hand=7,
+            reorder_level=2,
+        )
+        BranchStock.objects.create(
+            branch=self.branch_b,
+            product=product,
+            quantity_on_hand=3,
+            reorder_level=1,
+        )
+        return product_id, product, variants
+
+    def detail(self, product_id):
+        return self.client.get(f"/api/products/{product_id}/")
+
+    def snapshot(self, product):
+        product.refresh_from_db()
+        return {
+            "name": product.name,
+            "image": product.image.name,
+            "gallery": list(
+                ProductImage.objects.filter(product=product)
+                .order_by("id")
+                .values_list("id", "image", "position")
+            ),
+            "stock": list(
+                BranchStock.objects.filter(product=product)
+                .order_by("id")
+                .values_list("id", "quantity_on_hand", "reorder_level", "updated_at")
+            ),
+            "variants": list(
+                ProductVariant.objects.filter(product=product)
+                .order_by("id")
+                .values_list("id", "sku", "barcode", "attributes", "combination_key")
+            ),
+        }
+
+    def detail_variant_ids(self, product_id):
+        detail = self.detail(product_id)
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        return [row["id"] for row in detail.data["saved_variants"]]
+
+    def test_image_replacement_and_product_only_edits_preserve_variant_ids(self):
+        product_id, product, _ = self.create_product("STAB-IMAGE", "9911")
+        ids_before = self.detail_variant_ids(product_id)
+        self.assertEqual(len(ids_before), 2)
+        before = self.snapshot(product)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            replaced = self.client.patch(
+                f"/api/products/{product_id}/",
+                {"image": self.png_upload("replacement.png", size=(20, 18))},
+                format="multipart",
+            )
+        self.assertEqual(replaced.status_code, status.HTTP_200_OK, replaced.data)
+        self.assertEqual(self.detail_variant_ids(product_id), ids_before)
+        after_image = self.snapshot(product)
+        self.assertNotEqual(after_image["image"], before["image"])
+        self.assertEqual(after_image["gallery"], before["gallery"])
+        self.assertEqual(after_image["stock"], before["stock"])
+        self.assertEqual(after_image["variants"], before["variants"])
+
+        product_only = self.client.patch(
+            f"/api/products/{product_id}/",
+            {"name": "Stability frame updated", "brand": "Synthetic QA 2"},
+            format="json",
+        )
+        self.assertEqual(product_only.status_code, status.HTTP_200_OK, product_only.data)
+        self.assertEqual(self.detail_variant_ids(product_id), ids_before)
+        after_product_only = self.snapshot(product)
+        self.assertEqual(after_product_only["name"], "Stability frame updated")
+        self.assertEqual(after_product_only["image"], after_image["image"])
+        self.assertEqual(after_product_only["gallery"], before["gallery"])
+        self.assertEqual(after_product_only["stock"], before["stock"])
+        self.assertEqual(after_product_only["variants"], before["variants"])
+
+        self.authenticate(self.staff)
+        denied = self.client.patch(
+            f"/api/products/{product_id}/",
+            {
+                "name": "Staff must not write",
+                "image": self.png_upload("staff.png"),
+                "variants": json.dumps([]),
+            },
+            format="multipart",
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN, denied.data)
+        self.assertEqual(self.snapshot(product), after_product_only)
+
+    def test_resending_unchanged_variants_preserves_both_ids(self):
+        product_id, product, _ = self.create_product("STAB-RESEND", "9922")
+        detail = self.detail(product_id)
+        ids_before = [row["id"] for row in detail.data["saved_variants"]]
+        rows = [dict(row) for row in detail.data["saved_variants"]]
+        before = self.snapshot(product)
+
+        response = self.client.patch(
+            f"/api/products/{product_id}/",
+            {"variants": rows},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(self.detail_variant_ids(product_id), ids_before)
+        after = self.snapshot(product)
+        self.assertEqual(after["variants"], before["variants"])
+        self.assertEqual(after["gallery"], before["gallery"])
+        self.assertEqual(after["stock"], before["stock"])
+
+    def test_edited_variant_keeps_id_and_one_new_variant_is_created(self):
+        product_id, product, _ = self.create_product("STAB-EDIT", "9933")
+        detail = self.detail(product_id)
+        rows = [dict(row) for row in detail.data["saved_variants"]]
+        first_id = rows[0]["id"]
+        second_id = rows[1]["id"]
+        edited_sku = "STAB-EDIT-BLK50-V2"
+        rows[0]["sku"] = edited_sku
+        rows[0]["attributes"] = {"color": "Ink", "size": "50"}
+        rows.append(
+            {
+                "name": "Grey / 54",
+                "sku": "STAB-EDIT-GRY54",
+                "barcode": "99330003",
+                "attributes": {"color": "Grey", "size": "54"},
+                "sell_price": "1399.00",
+                "gst_rate": "5.00",
+            }
+        )
+
+        response = self.client.patch(
+            f"/api/products/{product_id}/",
+            {"variants": rows},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        after_detail = self.detail(product_id)
+        by_sku = {
+            row["sku"]: row for row in after_detail.data["saved_variants"]
+        }
+        self.assertEqual(len(by_sku), 3)
+        self.assertEqual(by_sku[edited_sku]["id"], first_id)
+        self.assertEqual(by_sku["STAB-EDIT-NAV52"]["id"], second_id)
+        self.assertEqual(
+            by_sku[edited_sku]["attributes"], {"color": "ink", "size": "50"}
+        )
+        self.assertNotIn(by_sku["STAB-EDIT-GRY54"]["id"], {first_id, second_id})
+        self.assertEqual(ProductVariant.objects.filter(product_id=product_id).count(), 3)
+        self.assertEqual(
+            len(set(row["id"] for row in after_detail.data["saved_variants"]) - {first_id, second_id}),
+            1,
+        )
+        self.assertEqual(ProductImage.objects.filter(product_id=product_id).count(), 1)
+        self.assertEqual(BranchStock.objects.filter(product_id=product_id).count(), 2)
+
+    def test_explicit_removal_and_rejected_updates_have_no_partial_writes(self):
+        product_id, product, _ = self.create_product("STAB-REMOVE", "9944")
+        other_id, other_product, _ = self.create_product("STAB-OTHER", "9955")
+        detail = self.detail(product_id)
+        rows = [dict(row) for row in detail.data["saved_variants"]]
+        before = self.snapshot(product)
+        foreign_id = ProductVariant.objects.filter(product_id=other_id).first().pk
+
+        foreign_rows = [dict(rows[0]), dict(rows[1])]
+        foreign_rows[1]["id"] = foreign_id
+        duplicate_rows = [dict(rows[0]), dict(rows[0])]
+        unknown_rows = [dict(rows[0]), dict(rows[1])]
+        unknown_rows[1]["id"] = 999999
+        invalid_rows = [dict(rows[0]), dict(rows[1])]
+        invalid_rows[1]["sku"] = ""
+
+        for label, submitted in (
+            ("foreign", foreign_rows),
+            ("duplicate", duplicate_rows),
+            ("unknown", unknown_rows),
+            ("invalid", invalid_rows),
+        ):
+            with self.subTest(case=label):
+                response = self.client.patch(
+                    f"/api/products/{product_id}/",
+                    {
+                        "name": "Must not persist",
+                        "variants": submitted,
+                    },
+                    format="json",
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST, response.data
+                )
+                self.assertIn("variants", response.data)
+                self.assertEqual(self.snapshot(product), before)
+
+        with patch(
+            "core.serializers.variant_reference_labels",
+            return_value=["sale lines"],
+        ):
+            blocked = self.client.patch(
+                f"/api/products/{product_id}/",
+                {"variants": []},
+                format="json",
+            )
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST, blocked.data)
+        self.assertIn("sale lines", str(blocked.data))
+        self.assertIn("cannot be removed", str(blocked.data))
+        self.assertEqual(self.snapshot(product), before)
+
+        multipart_removed = self.client.patch(
+            f"/api/products/{product_id}/",
+            {"variants": json.dumps([])},
+            format="multipart",
+        )
+        self.assertEqual(
+            multipart_removed.status_code, status.HTTP_200_OK, multipart_removed.data
+        )
+        self.assertEqual(ProductVariant.objects.filter(product_id=product_id).count(), 0)
+
+        removed = self.client.patch(
+            f"/api/products/{product_id}/",
+            {"variants": []},
+            format="json",
+        )
+        self.assertEqual(removed.status_code, status.HTTP_200_OK, removed.data)
+        self.assertEqual(ProductVariant.objects.filter(product_id=product_id).count(), 0)
+        after = self.snapshot(product)
+        self.assertEqual(after["gallery"], before["gallery"])
+        self.assertEqual(after["stock"], before["stock"])
+        self.assertEqual(after["image"], before["image"])
+        self.assertEqual(
+            ProductVariant.objects.filter(product_id=other_id).count(), 2
+        )
+        self.assertEqual(other_product.sku, "STAB-OTHER")

@@ -1,7 +1,76 @@
+import os
+import json
+import logging
+import uuid
+import warnings
+from decimal import Decimal, InvalidOperation
+
+from django.core.files.storage import default_storage
+from django.db import IntegrityError, transaction
+from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from .models import Branch, BranchStock, Product, User
+from .models import Branch, BranchStock, Product, ProductImage, ProductVariant, User
+
+logger = logging.getLogger(__name__)
+
+_MISSING = object()
+
+
+def parse_variant_id(value):
+    """Return (id, error) for a submitted variant ID; blank means a new row."""
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, "Variant ID must be a positive integer."
+    text = str(value).strip()
+    if not text:
+        return None, None
+    if not text.isdigit() or int(text) <= 0:
+        return None, "Variant ID must be a positive integer."
+    return int(text), None
+
+
+def variant_reference_labels(variant):
+    """Describe reverse relations that would make a variant removal unsafe."""
+    labels = []
+    for relation in ProductVariant._meta.related_objects:
+        accessor = relation.get_accessor_name()
+        if not accessor:
+            continue
+        try:
+            related = getattr(variant, accessor)
+        except AttributeError:
+            continue
+        if hasattr(related, "exists") and related.exists():
+            labels.append(str(relation.related_model._meta.verbose_name_plural))
+    return labels
+
+
+def variant_reference_error(variant):
+    labels = variant_reference_labels(variant)
+    if not labels:
+        return None
+    return (
+        f"Variant {variant.sku} is referenced by {', '.join(labels)} "
+        "and cannot be removed."
+    )
+
+
+def delete_product_image_if_unreferenced(name, except_product_id=None):
+    if not name:
+        return
+    references = Product.objects.filter(image=name)
+    if except_product_id is not None:
+        references = references.exclude(pk=except_product_id)
+    if references.exists() or ProductImage.objects.filter(image=name).exists():
+        return
+    try:
+        default_storage.delete(name)
+    except OSError:
+        # Keeping an orphan file is safer than breaking a database reference.
+        logger.exception("Unable to delete superseded catalog image %s", name)
 
 
 class BranchSerializer(serializers.ModelSerializer):
@@ -11,9 +80,634 @@ class BranchSerializer(serializers.ModelSerializer):
 
 
 class ProductSerializer(serializers.ModelSerializer):
+    barcode = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, allow_null=True
+    )
+    stock_on_hand = serializers.IntegerField(
+        source="stock_total", read_only=True, default=0
+    )
+    variants = serializers.ListField(
+        child=serializers.DictField(), required=False, write_only=True
+    )
+    saved_variants = serializers.SerializerMethodField()
+    remove_image = serializers.BooleanField(write_only=True, required=False)
+    image = serializers.ImageField(required=False, allow_null=True)
+    images = serializers.ListField(
+        child=serializers.FileField(allow_empty_file=False),
+        required=False,
+        write_only=True,
+    )
+    gallery = serializers.SerializerMethodField()
+
+    MAX_IMAGE_BYTES = 5 * 1024 * 1024
+    IMAGE_FORMATS = {
+        "JPEG": ("image/jpeg", {".jpg", ".jpeg"}),
+        "PNG": ("image/png", {".png"}),
+        "WEBP": ("image/webp", {".webp"}),
+    }
+
     class Meta:
         model = Product
-        fields = ["id", "sku", "name", "category", "brand", "sell_price", "gst_rate"]
+        fields = [
+            "id",
+            "sku",
+            "barcode",
+            "name",
+            "category",
+            "brand",
+            "sell_price",
+            "gst_rate",
+            "image",
+            "is_active",
+            "stock_on_hand",
+            "variants",
+            "saved_variants",
+            "images",
+            "gallery",
+            "remove_image",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["saved_variants", "gallery"]
+
+    def validate_name(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Product name is required.")
+        return value
+
+    def validate_sku(self, value):
+        value = value.strip().upper()
+        if not value:
+            raise serializers.ValidationError("SKU / item code is required.")
+        matches = Product.objects.filter(sku__iexact=value)
+        variant_matches = ProductVariant.objects.filter(sku__iexact=value)
+        if self.instance is not None:
+            matches = matches.exclude(pk=self.instance.pk)
+            variant_matches = variant_matches.exclude(product=self.instance)
+        if matches.exists() or variant_matches.exists():
+            raise serializers.ValidationError(
+                "A product with this SKU / item code already exists."
+            )
+        return value
+
+    def validate_barcode(self, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        matches = Product.objects.filter(barcode__iexact=value)
+        variant_matches = ProductVariant.objects.filter(barcode__iexact=value)
+        if self.instance is not None:
+            matches = matches.exclude(pk=self.instance.pk)
+            variant_matches = variant_matches.exclude(product=self.instance)
+        if matches.exists() or variant_matches.exists():
+            raise serializers.ValidationError(
+                "A product with this barcode already exists."
+            )
+        return value
+
+    def validate_image(self, uploaded):
+        return self._validate_image_file(uploaded)
+
+    def _validate_image_file(self, uploaded):
+        if uploaded is None:
+            return uploaded
+        if not uploaded.size:
+            raise serializers.ValidationError("The selected image file is empty.")
+        if uploaded.size > self.MAX_IMAGE_BYTES:
+            raise serializers.ValidationError("Images must be 5 MB or smaller.")
+        extension = os.path.splitext(uploaded.name)[1].lower()
+        try:
+            uploaded.seek(0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(uploaded) as image:
+                    detected = image.format
+                    width, height = image.size
+                    image.verify()
+            if detected not in self.IMAGE_FORMATS:
+                raise serializers.ValidationError(
+                    "Use a JPEG, PNG, or WebP image."
+                )
+            mime, extensions = self.IMAGE_FORMATS[detected]
+            if extension not in extensions:
+                raise serializers.ValidationError(
+                    "The image extension does not match its actual format."
+                )
+            content_type = getattr(uploaded, "content_type", None)
+            if content_type and content_type.lower() != mime:
+                raise serializers.ValidationError(
+                    "The uploaded content type does not match the image format."
+                )
+            if (
+                width <= 0
+                or height <= 0
+                or width > 10000
+                or height > 10000
+                or width * height > 40_000_000
+            ):
+                raise serializers.ValidationError(
+                    "Image dimensions must be at most 10,000 × 10,000 pixels and 40 megapixels."
+                )
+        except serializers.ValidationError:
+            raise
+        except (
+            UnidentifiedImageError,
+            OSError,
+            Image.DecompressionBombError,
+            Image.DecompressionBombWarning,
+            ValueError,
+        ) as exc:
+            raise serializers.ValidationError(
+                "This file is not a valid, safely decodable image."
+            ) from exc
+        finally:
+            uploaded.seek(0)
+        return uploaded
+
+    def validate_images(self, uploaded_images):
+        if not uploaded_images:
+            raise serializers.ValidationError(
+                "Select at least one image or omit the image list."
+            )
+        if len(uploaded_images) > 4:
+            raise serializers.ValidationError("A product can have at most 4 images.")
+        validated = []
+        for index, uploaded in enumerate(uploaded_images):
+            try:
+                validated.append(self._validate_image_file(uploaded))
+            except serializers.ValidationError as exc:
+                raise serializers.ValidationError(
+                    {index: exc.detail}
+                ) from exc
+        return validated
+
+    def validate_variants(self, rows):
+        if not rows:
+            if self.instance is None:
+                raise serializers.ValidationError(
+                    "Add at least one variant when using the multi-variant workflow."
+                )
+            # On update an explicitly empty list is an intentional removal.
+            return []
+        seen_ids = set()
+        seen_skus = set()
+        seen_barcodes = set()
+        seen_combinations = set()
+        errors = []
+        for index, row in enumerate(rows):
+            row_errors = {}
+            variant_id, id_error = parse_variant_id(row.get("id"))
+            if id_error:
+                row_errors["id"] = id_error
+            elif variant_id is not None:
+                if self.instance is None:
+                    row_errors["id"] = "New variants cannot include an ID."
+                elif variant_id in seen_ids:
+                    row_errors["id"] = "This variant ID is duplicated."
+                else:
+                    existing = ProductVariant.objects.filter(pk=variant_id).first()
+                    if existing is None:
+                        row_errors["id"] = "This variant no longer exists."
+                    elif existing.product_id != self.instance.pk:
+                        row_errors["id"] = "This variant belongs to another product."
+                    seen_ids.add(variant_id)
+            name = str(row.get("name", "")).strip()
+            sku = str(row.get("sku", "")).strip().upper()
+            barcode = str(row.get("barcode") or "").strip()
+            attributes = row.get("attributes", {})
+            if not name:
+                row_errors["name"] = "Variant name is required."
+            if not sku:
+                row_errors["sku"] = "Variant SKU / item code is required."
+            elif len(sku) > 64:
+                row_errors["sku"] = "Variant SKU must be 64 characters or fewer."
+            elif sku.casefold() in seen_skus:
+                row_errors["sku"] = "This variant SKU is duplicated."
+            else:
+                product_matches = Product.objects.filter(sku__iexact=sku)
+                variant_matches = ProductVariant.objects.filter(sku__iexact=sku)
+                if self.instance:
+                    product_matches = product_matches.exclude(pk=self.instance.pk)
+                    variant_matches = variant_matches.exclude(product=self.instance)
+                if (
+                    product_matches.exists()
+                    or variant_matches.exists()
+                    or sku.casefold()
+                    == str(self.initial_data.get("sku", "")).strip().casefold()
+                ):
+                    row_errors["sku"] = "A product or variant already uses this SKU."
+            if barcode:
+                if len(barcode) > 64:
+                    row_errors["barcode"] = "Barcode must be 64 characters or fewer."
+                elif barcode.casefold() in seen_barcodes:
+                    row_errors["barcode"] = "This variant barcode is duplicated."
+                else:
+                    product_matches = Product.objects.filter(barcode__iexact=barcode)
+                    variant_matches = ProductVariant.objects.filter(
+                        barcode__iexact=barcode
+                    )
+                    if self.instance:
+                        product_matches = product_matches.exclude(pk=self.instance.pk)
+                        variant_matches = variant_matches.exclude(
+                            product=self.instance
+                        )
+                    if (
+                        product_matches.exists()
+                        or variant_matches.exists()
+                        or barcode.casefold()
+                        == str(self.initial_data.get("barcode", "")).strip().casefold()
+                    ):
+                        row_errors["barcode"] = (
+                            "A product or variant already uses this barcode."
+                        )
+            if not isinstance(attributes, dict) or not attributes:
+                row_errors["attributes"] = "Add at least one variant attribute."
+                normalized_attributes = {}
+            else:
+                normalized_attributes = {
+                    str(key).strip().lower(): str(value).strip().casefold()
+                    for key, value in attributes.items()
+                    if str(key).strip() and str(value).strip()
+                }
+                if not normalized_attributes:
+                    row_errors["attributes"] = "Variant attributes cannot be blank."
+                elif (
+                    len(normalized_attributes) > 8
+                    or any(len(key) > 40 or len(value) > 80
+                           for key, value in normalized_attributes.items())
+                ):
+                    row_errors["attributes"] = (
+                        "Use up to 8 attributes; attribute names must be at most 40 "
+                        "characters and values at most 80."
+                    )
+            combination = tuple(sorted(normalized_attributes.items()))
+            if combination in seen_combinations:
+                row_errors["attributes"] = "This option combination is duplicated."
+            if len(name) > 120:
+                row_errors["name"] = "Variant name must be 120 characters or fewer."
+            price = row.get("sell_price")
+            gst = row.get("gst_rate")
+            for key, value, maximum, label in (
+                ("sell_price", price, None, "Selling price"),
+                ("gst_rate", gst, 100, "GST rate"),
+            ):
+                if value in (None, ""):
+                    continue
+                try:
+                    decimal_value = Decimal(str(value))
+                    if not decimal_value.is_finite() or decimal_value < 0:
+                        raise ValueError
+                    if maximum is not None and decimal_value > maximum:
+                        raise ValueError
+                    if decimal_value.as_tuple().exponent < -2:
+                        raise ValueError
+                    if key == "sell_price" and decimal_value > Decimal(
+                        "9999999999.99"
+                    ):
+                        raise ValueError
+                except (InvalidOperation, ValueError):
+                    row_errors[key] = (
+                        f"{label} must be a non-negative value with at most two decimal places"
+                        + (" and no more than 100." if key == "gst_rate" else ".")
+                    )
+            seen_skus.add(sku.casefold())
+            if barcode:
+                seen_barcodes.add(barcode.casefold())
+            seen_combinations.add(combination)
+            errors.append(row_errors)
+        if any(errors):
+            raise serializers.ValidationError(errors)
+        return rows
+
+    def to_internal_value(self, data):
+        if hasattr(data, "getlist"):
+            variant_data = data.get("variants")
+            normalized = {key: data.get(key) for key in data.keys()}
+            image_list = data.getlist("images")
+            if image_list:
+                normalized["images"] = image_list
+            if isinstance(variant_data, str):
+                try:
+                    normalized["variants"] = json.loads(variant_data)
+                except (TypeError, ValueError) as exc:
+                    raise serializers.ValidationError(
+                        {"variants": "Variants must be a valid JSON array."}
+                    ) from exc
+            data = normalized
+        elif isinstance(data.get("variants"), str):
+            try:
+                parsed = json.loads(data["variants"])
+            except (TypeError, ValueError) as exc:
+                raise serializers.ValidationError(
+                    {"variants": "Variants must be a valid JSON array."}
+                ) from exc
+            data = dict(data)
+            data["variants"] = parsed
+        return super().to_internal_value(data)
+
+    def get_saved_variants(self, product):
+        return ProductVariantSerializer(
+            product.variants.all(), many=True, context=self.context
+        ).data
+
+    def get_gallery(self, product):
+        request = self.context.get("request")
+        images = []
+        if product.image:
+            url = product.image.url
+            images.append(
+                {
+                    "id": None,
+                    "url": request.build_absolute_uri(url) if request else url,
+                    "alt_text": product.name,
+                    "position": 0,
+                    "is_primary": True,
+                }
+            )
+        for item in product.gallery_images.all():
+            url = item.image.url
+            images.append(
+                {
+                    "id": item.pk,
+                    "url": request.build_absolute_uri(url) if request else url,
+                    "alt_text": item.alt_text or product.name,
+                    "position": item.position,
+                    "is_primary": False,
+                }
+            )
+        return images
+
+    def validate_sell_price(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("Selling price cannot be negative.")
+        return value
+
+    def validate_gst_rate(self, value):
+        if value is not None and not (0 <= value <= 100):
+            raise serializers.ValidationError("GST rate must be between 0 and 100.")
+        return value
+
+    def validate(self, attrs):
+        remove_image = attrs.get("remove_image", False)
+        if remove_image and (attrs.get("image") or attrs.get("images")):
+            raise serializers.ValidationError(
+                {"image": "Choose either image replacement or image removal."}
+            )
+        if attrs.get("image") and attrs.get("images"):
+            raise serializers.ValidationError(
+                {"images": "Use either the legacy single image field or image gallery."}
+            )
+        self._validate_identifier_conflicts(attrs)
+        self._validate_variant_removals(attrs)
+        return attrs
+
+    def _proposed_product_identifiers(self, attrs):
+        sku = attrs.get("sku")
+        if sku is None and self.instance is not None:
+            sku = self.instance.sku
+        barcode = attrs.get("barcode", _MISSING)
+        if barcode is _MISSING:
+            barcode = self.instance.barcode if self.instance is not None else None
+        return (
+            str(sku or "").strip().upper(),
+            str(barcode or "").strip() or None,
+        )
+
+    def _validate_identifier_conflicts(self, attrs):
+        product_sku, product_barcode = self._proposed_product_identifiers(attrs)
+        if "variants" in attrs:
+            rows = attrs["variants"]
+            row_errors = [{} for _ in rows]
+            for index, row in enumerate(rows):
+                row_sku = str(row.get("sku", "")).strip().upper()
+                row_barcode = str(row.get("barcode") or "").strip() or None
+                if product_sku and row_sku == product_sku:
+                    row_errors[index]["sku"] = "A variant cannot use the product SKU."
+                if (
+                    product_barcode
+                    and row_barcode
+                    and row_barcode.casefold() == product_barcode.casefold()
+                ):
+                    row_errors[index]["barcode"] = (
+                        "A variant cannot use the product barcode."
+                    )
+            if any(row_errors):
+                raise serializers.ValidationError({"variants": row_errors})
+        elif self.instance is not None:
+            remaining = self.instance.variants.all()
+            if product_sku and remaining.filter(sku__iexact=product_sku).exists():
+                raise serializers.ValidationError(
+                    {"sku": "The product SKU is already used by one of its variants."}
+                )
+            if (
+                product_barcode
+                and remaining.filter(barcode__iexact=product_barcode).exists()
+            ):
+                raise serializers.ValidationError(
+                    {
+                        "barcode": (
+                            "The product barcode is already used by one of its variants."
+                        )
+                    }
+                )
+
+    def _validate_variant_removals(self, attrs):
+        if self.instance is None or "variants" not in attrs:
+            return
+        kept_ids = set()
+        for row in attrs["variants"]:
+            variant_id, error = parse_variant_id(row.get("id"))
+            if variant_id is not None and error is None:
+                kept_ids.add(variant_id)
+        for variant in self.instance.variants.exclude(pk__in=kept_ids):
+            message = variant_reference_error(variant)
+            if message:
+                raise serializers.ValidationError({"variants": message})
+
+    def _sync_variants(self, product, rows):
+        if rows is None:
+            return
+        planned = []
+        kept_ids = []
+        for row in rows:
+            variant_id, error = parse_variant_id(row.get("id"))
+            if error:
+                raise serializers.ValidationError({"variants": error})
+            values = {
+                "name": str(row["name"]).strip(),
+                "sku": str(row["sku"]).strip().upper(),
+                "barcode": str(row.get("barcode") or "").strip() or None,
+                "attributes": row.get("attributes", {}),
+                "sell_price": row.get("sell_price") or None,
+                "gst_rate": row.get("gst_rate") or None,
+                "is_active": row.get("is_active", True),
+            }
+            if variant_id is not None:
+                if not product.variants.filter(pk=variant_id).exists():
+                    raise serializers.ValidationError(
+                        {"variants": "This variant does not belong to this product."}
+                    )
+                kept_ids.append(variant_id)
+            planned.append((variant_id, values))
+        if len(kept_ids) != len(set(kept_ids)):
+            raise serializers.ValidationError(
+                {"variants": "A variant ID cannot appear more than once."}
+            )
+        removable = product.variants.exclude(pk__in=kept_ids).select_for_update()
+        for variant in removable:
+            message = variant_reference_error(variant)
+            if message:
+                raise serializers.ValidationError({"variants": message})
+        removable.delete()
+
+        # Temporarily free globally and locally unique identifiers so existing IDs
+        # can swap SKUs, barcodes, or option combinations without colliding.
+        for variant in product.variants.all():
+            token = uuid.uuid4().hex
+            ProductVariant.objects.filter(pk=variant.pk).update(
+                sku=f"__tmp_sku_{token}",
+                barcode=f"__tmp_barcode_{token}",
+                combination_key=f"__tmp_combination_{token}",
+            )
+        for variant_id, values in planned:
+            if variant_id is None:
+                ProductVariant.objects.create(product=product, **values)
+                continue
+            variant = ProductVariant.objects.get(pk=variant_id, product=product)
+            for field, value in values.items():
+                setattr(variant, field, value)
+            variant.save()
+
+    def create(self, validated_data):
+        rows = validated_data.pop("variants", None)
+        gallery = validated_data.pop("images", None)
+        validated_data.pop("remove_image", None)
+        image = validated_data.get("image")
+        saved_image_names = []
+        if gallery is not None:
+            validated_data["image"] = gallery[0]
+        validated_data.setdefault("image", "")
+        product = Product(**validated_data)
+        try:
+            with transaction.atomic():
+                product.save()
+                if gallery is not None:
+                    saved_image_names.append(product.image.name)
+                    for position, upload in enumerate(gallery[1:], start=1):
+                        item = ProductImage.objects.create(
+                            product=product,
+                            image=upload,
+                            alt_text=product.name,
+                            position=position,
+                        )
+                        saved_image_names.append(item.image.name)
+                self._sync_variants(product, rows)
+            return product
+        except (IntegrityError, OSError) as exc:
+            candidate_names = set(saved_image_names)
+            if product.image and (image or gallery):
+                candidate_names.add(product.image.name)
+            for name in candidate_names:
+                delete_product_image_if_unreferenced(name)
+            if isinstance(exc, IntegrityError):
+                raise serializers.ValidationError(
+                    {"variants": "A product or variant identifier is already in use."}
+                ) from exc
+            raise
+
+    def update(self, instance, validated_data):
+        rows = validated_data.pop("variants", None)
+        gallery = validated_data.pop("images", None)
+        remove_image = validated_data.pop("remove_image", False)
+        old_image_name = instance.image.name if instance.image else ""
+        image = validated_data.get("image")
+        new_image_name = ""
+        old_gallery_names = [
+            item.image.name for item in instance.gallery_images.all() if item.image
+        ]
+        new_gallery_names = []
+        if gallery is not None:
+            validated_data["image"] = gallery[0]
+            image = gallery[0]
+        if remove_image:
+            validated_data["image"] = ""
+        try:
+            with transaction.atomic():
+                product = super().update(instance, validated_data)
+                if image and product.image:
+                    new_image_name = product.image.name
+                if gallery is not None:
+                    product.gallery_images.all().delete()
+                    for position, upload in enumerate(gallery[1:], start=1):
+                        item = ProductImage.objects.create(
+                            product=product,
+                            image=upload,
+                            alt_text=product.name,
+                            position=position,
+                        )
+                        new_gallery_names.append(item.image.name)
+                    for old_name in [old_image_name, *old_gallery_names]:
+                        if old_name and old_name not in {
+                            product.image.name,
+                            *(entry.image.name for entry in product.gallery_images.all()),
+                        }:
+                            transaction.on_commit(
+                                lambda name=old_name: delete_product_image_if_unreferenced(
+                                    name, except_product_id=product.pk
+                                )
+                            )
+                elif remove_image:
+                    product.gallery_images.all().delete()
+                    for old_name in [old_image_name, *old_gallery_names]:
+                        if old_name:
+                            transaction.on_commit(
+                                lambda name=old_name: delete_product_image_if_unreferenced(
+                                    name, except_product_id=product.pk
+                                )
+                            )
+                self._sync_variants(product, rows)
+                current_image_name = product.image.name if product.image else ""
+                if (
+                    gallery is None
+                    and not remove_image
+                    and old_image_name
+                    and old_image_name != current_image_name
+                ):
+                    transaction.on_commit(
+                        lambda: delete_product_image_if_unreferenced(
+                            old_image_name, except_product_id=product.pk
+                        )
+                    )
+            return product
+        except (IntegrityError, OSError) as exc:
+            if image and instance.image and instance.image.name != old_image_name:
+                new_image_name = instance.image.name
+            for name in set(new_gallery_names + [new_image_name]):
+                if name and name != old_image_name:
+                    delete_product_image_if_unreferenced(name)
+            if isinstance(exc, IntegrityError):
+                raise serializers.ValidationError(
+                    {"variants": "A product or variant identifier is already in use."}
+                ) from exc
+            raise
+
+
+class ProductVariantSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProductVariant
+        fields = [
+            "id",
+            "name",
+            "sku",
+            "barcode",
+            "attributes",
+            "sell_price",
+            "gst_rate",
+            "is_active",
+        ]
 
 
 class UserSerializer(serializers.ModelSerializer):

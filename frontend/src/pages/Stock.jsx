@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import api from "../api";
 import { clearSession, getStoredUser } from "../auth";
 
@@ -70,9 +70,14 @@ export default function StockPage() {
             {user?.branch ? ` · ${user.branch.name}` : " · All branches"}
           </p>
         </div>
-        <button type="button" className="secondary" onClick={logout}>
-          Sign out
-        </button>
+        <div className="page-actions">
+          <Link className="secondary button-link" to="/catalog">
+            Product catalog
+          </Link>
+          <button type="button" className="secondary" onClick={logout}>
+            Sign out
+          </button>
+        </div>
       </header>
 
       <section className="toolbar">

@@ -1,6 +1,8 @@
 """Milestone 1 shared masters and branch stock."""
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
+import json
+import uuid
 
 ROLE_STAFF = "staff"
 ROLE_MANAGER = "manager"
@@ -11,6 +13,13 @@ ROLE_CHOICES = [
     (ROLE_MANAGER, "Shop Manager"),
     (ROLE_SUPER_ADMIN, "Super Admin / Head Office"),
 ]
+
+
+def catalog_image_path(instance, filename):
+    suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else "img"
+    if suffix not in {"jpg", "jpeg", "png", "webp"}:
+        suffix = "img"
+    return f"catalog/products/{uuid.uuid4().hex}.{suffix}"
 
 
 class Branch(models.Model):
@@ -89,11 +98,13 @@ class User(AbstractBaseUser, PermissionsMixin):
 
 class Product(models.Model):
     sku = models.CharField(max_length=64, unique=True)
+    barcode = models.CharField(max_length=64, unique=True, null=True, blank=True)
     name = models.CharField(max_length=200)
     category = models.CharField(max_length=64, blank=True)
     brand = models.CharField(max_length=120, blank=True)
     sell_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    image = models.ImageField(upload_to=catalog_image_path, blank=True, default="")
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -106,7 +117,77 @@ class Product(models.Model):
 
     def save(self, *args, **kwargs):
         self.sku = self.sku.strip().upper()
+        if self.barcode:
+            self.barcode = self.barcode.strip() or None
+        else:
+            self.barcode = None
         super().save(*args, **kwargs)
+
+
+class ProductImage(models.Model):
+    product = models.ForeignKey(
+        Product, on_delete=models.CASCADE, related_name="gallery_images"
+    )
+    image = models.ImageField(upload_to=catalog_image_path)
+    alt_text = models.CharField(max_length=200, blank=True)
+    position = models.PositiveSmallIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["position", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product", "position"], name="uniq_product_image_position"
+            )
+        ]
+
+
+class ProductVariant(models.Model):
+    """A sellable SKU option belonging to a shared catalog product."""
+
+    product = models.ForeignKey(
+        Product, on_delete=models.CASCADE, related_name="variants"
+    )
+    name = models.CharField(max_length=120)
+    sku = models.CharField(max_length=64, unique=True)
+    barcode = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    attributes = models.JSONField(default=dict)
+    combination_key = models.CharField(max_length=512)
+    sell_price = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    gst_rate = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sku"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product", "combination_key"],
+                name="uniq_product_variant_combination",
+            )
+        ]
+
+    def save(self, *args, **kwargs):
+        self.sku = self.sku.strip().upper()
+        self.barcode = (self.barcode or "").strip() or None
+        normalized = {
+            str(key).strip().lower(): str(value).strip().casefold()
+            for key, value in (self.attributes or {}).items()
+            if str(key).strip() and str(value).strip()
+        }
+        self.attributes = normalized
+        self.combination_key = json.dumps(
+            normalized, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+        )
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.sku} - {self.name}"
 
 
 class BranchStock(models.Model):

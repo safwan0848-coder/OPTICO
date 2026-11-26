@@ -1,0 +1,108 @@
+import { Link, NavLink, useNavigate } from "react-router-dom";
+import { clearSession, getStoredUser } from "../auth";
+
+function navClass({ isActive }) {
+  return isActive ? "app-nav-link app-nav-link-active" : "app-nav-link";
+}
+
+export default function AppShell({ children }) {
+  const navigate = useNavigate();
+  const user = getStoredUser();
+  const canWrite = user?.role === "super_admin" || user?.is_superuser;
+  const branchLabel = user?.branch
+    ? `${user.branch.code} · ${user.branch.name}`
+    : "All branches";
+
+  function logout() {
+    clearSession();
+    navigate("/login", { replace: true });
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="app-sidebar">
+        <Link className="app-brand" to="/catalog">
+          <span className="app-brand-mark" aria-hidden="true">O</span>
+          <span className="app-brand-copy">
+            <strong>OPTICO</strong>
+            <small>Optical Retail POS</small>
+          </span>
+        </Link>
+
+        <nav className="app-nav" aria-label="Primary navigation">
+          <p className="app-nav-heading">Store operations</p>
+          <span className="app-nav-link app-nav-link-disabled">Dashboard</span>
+
+          <p className="app-nav-heading">Inventory</p>
+          <NavLink to="/catalog" end className={navClass}>
+            Product catalog
+          </NavLink>
+          {canWrite && (
+            <NavLink to="/catalog/new" className={navClass}>
+              Add product
+            </NavLink>
+          )}
+          <NavLink to="/stock" className={navClass}>
+            Branch stock
+          </NavLink>
+          <span className="app-nav-link app-nav-link-disabled">Barcode &amp; labels</span>
+          <span className="app-nav-link app-nav-link-disabled">Stock movement</span>
+          <span className="app-nav-link app-nav-link-disabled">Bulk import</span>
+
+          <p className="app-nav-heading">Customers &amp; prescriptions</p>
+          <span className="app-nav-link app-nav-link-disabled">Customer directory</span>
+
+          <p className="app-nav-heading">Operations</p>
+          <span className="app-nav-link app-nav-link-disabled">Orders</span>
+          <span className="app-nav-link app-nav-link-disabled">Billing &amp; POS</span>
+          <span className="app-nav-link app-nav-link-disabled">Reports</span>
+          <span className="app-nav-link app-nav-link-disabled">Settings</span>
+        </nav>
+
+        <div className="app-sidebar-footer">
+          <span className="app-branch-dot" aria-hidden="true" />
+          <div>
+            <strong>{branchLabel}</strong>
+            <small>Signed-in branch scope</small>
+          </div>
+        </div>
+      </aside>
+
+      <div className="app-main">
+        <header className="app-topbar">
+          <nav className="app-mobile-nav" aria-label="Compact navigation">
+            <NavLink to="/catalog" end className={navClass}>
+              Catalog
+            </NavLink>
+            {canWrite && (
+              <NavLink to="/catalog/new" className={navClass}>
+                Add product
+              </NavLink>
+            )}
+            <NavLink to="/stock" className={navClass}>
+              Branch stock
+            </NavLink>
+          </nav>
+
+          <div className="app-topbar-right">
+            <span className="app-branch-chip">{branchLabel}</span>
+            <div className="app-user">
+              <span className="app-user-avatar" aria-hidden="true">
+                {(user?.full_name || user?.email || "U").slice(0, 1).toUpperCase()}
+              </span>
+              <span className="app-user-copy">
+                <strong>{user?.full_name || user?.email}</strong>
+                <small>{user?.role_label || user?.role}</small>
+              </span>
+            </div>
+            <button type="button" className="app-signout" onClick={logout}>
+              Sign out
+            </button>
+          </div>
+        </header>
+
+        <main className="app-content">{children}</main>
+      </div>
+    </div>
+  );
+}

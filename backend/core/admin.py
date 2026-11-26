@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 
-from .models import Branch, BranchStock, Product, User
+from .models import Branch, BranchStock, Product, ProductImage, ProductVariant, User
 
 
 @admin.register(Branch)
@@ -41,6 +41,18 @@ class UserAdmin(DjangoUserAdmin):
 class ProductAdmin(admin.ModelAdmin):
     list_display = ("sku", "name", "category", "brand", "sell_price", "is_active")
     search_fields = ("sku", "name", "brand")
+
+
+@admin.register(ProductVariant)
+class ProductVariantAdmin(admin.ModelAdmin):
+    list_display = ("sku", "name", "product", "barcode", "is_active")
+    search_fields = ("sku", "barcode", "name", "product__name")
+
+
+@admin.register(ProductImage)
+class ProductImageAdmin(admin.ModelAdmin):
+    list_display = ("product", "position", "alt_text", "created_at")
+    search_fields = ("product__sku", "product__name", "alt_text")
 
 
 @admin.register(BranchStock)

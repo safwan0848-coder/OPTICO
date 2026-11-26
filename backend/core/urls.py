@@ -9,4 +9,11 @@ urlpatterns = [
     path("branches/", views.BranchListView.as_view(), name="branch-list"),
     path("stock/", views.StockListView.as_view(), name="stock-list"),
     path("stock/<int:pk>/", views.StockDetailView.as_view(), name="stock-detail"),
+    path("products/", views.ProductListView.as_view(), name="product-list"),
+    path("products/facets/", views.ProductFacetsView.as_view(), name="product-facets"),
+    path(
+        "products/<int:pk>/",
+        views.ProductDetailView.as_view(),
+        name="product-detail",
+    ),
 ]

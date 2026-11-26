@@ -59,6 +59,7 @@ class Command(BaseCommand):
         product, _ = Product.objects.update_or_create(
             sku="OPT-SAMPLE-001",
             defaults={
+                "barcode": "8901234567890",
                 "name": "Sample Frame",
                 "category": "Frames",
                 "brand": "Optico Demo",
