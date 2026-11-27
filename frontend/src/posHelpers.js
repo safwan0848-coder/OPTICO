@@ -2,6 +2,9 @@ import { normalizePhone } from "./customerHelpers";
 
 const NO_MATCH = 99;
 
+export const FULFILLMENT_IN_STOCK = "in_stock";
+export const FULFILLMENT_EXTERNAL = "external_sourcing";
+
 export function normalizedCode(value) {
   return String(value || "").trim().toUpperCase();
 }
@@ -18,8 +21,24 @@ export function formatCurrency(value) {
   }).format(amount);
 }
 
-export function cartKey(productId, variantId) {
-  return `${productId}:${variantId || "product"}`;
+export function cartKey(
+  productId,
+  variantId,
+  fulfillment = FULFILLMENT_IN_STOCK,
+) {
+  return `${productId}:${variantId || "product"}:${fulfillment}`;
+}
+
+export function formatOrderDate(value, includeTime = false) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    ...(includeTime ? { hour: "2-digit", minute: "2-digit" } : {}),
+  }).format(date);
 }
 
 export function parseApiError(error, fallback = "The request could not be completed.") {
@@ -154,15 +173,48 @@ export function sellableItems(product) {
   ];
 }
 
+/** One server-facing sale line, shared by quote and finalization requests. */
+export function saleLinePayload(line) {
+  const fulfillment = line.fulfillment || FULFILLMENT_IN_STOCK;
+  const payload = {
+    product: Number(line.productId),
+    quantity: Number(line.quantity),
+    fulfillment,
+    ...(line.variantId ? { variant: Number(line.variantId) } : {}),
+  };
+
+  if (fulfillment === FULFILLMENT_EXTERNAL) {
+    payload.prescription = line.prescription
+      ? Number(line.prescription)
+      : null;
+    payload.lab_or_supplier = String(line.lab_or_supplier || "").trim();
+    if (line.expected_date) payload.expected_date = line.expected_date;
+  }
+
+  return payload;
+}
+
 export function buildQuotePayload({ branchCode, customerId, cart }) {
   const payload = {
-    lines: Object.values(cart || {}).map((line) => ({
-      product: line.productId,
-      quantity: line.quantity,
-      ...(line.variantId ? { variant: line.variantId } : {}),
-    })),
+    lines: Object.values(cart || {}).map(saleLinePayload),
   };
   if (customerId) payload.customer = customerId;
   if (branchCode) payload.branch = branchCode;
   return payload;
+}
+
+export function saleLineFingerprint(line) {
+  return [
+    line.productId,
+    line.variantId || null,
+    Number(line.quantity),
+    line.fulfillment || FULFILLMENT_IN_STOCK,
+    line.fulfillment === FULFILLMENT_EXTERNAL
+      ? line.prescription || null
+      : null,
+    line.fulfillment === FULFILLMENT_EXTERNAL
+      ? String(line.lab_or_supplier || "").trim()
+      : "",
+    line.fulfillment === FULFILLMENT_EXTERNAL ? line.expected_date || "" : "",
+  ];
 }

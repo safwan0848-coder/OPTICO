@@ -9,7 +9,7 @@ from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
-from rest_framework.exceptions import APIException
+from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from .branch_access import (
@@ -18,13 +18,28 @@ from .branch_access import (
     resolve_stock_branch_for_write,
 )
 from .models import (
+    ALLOWED_ORDER_TRANSITIONS,
     Branch,
     BranchStock,
     Customer,
     ENTRY_OPENING,
     ENTRY_RECEIVED,
     ENTRY_TYPE_CHOICES,
+    FULFILLMENT_CHOICES,
+    FULFILLMENT_EXTERNAL,
+    FULFILLMENT_IN_STOCK,
+    ORDER_AWAITING_SOURCING,
+    ORDER_DELIVERED,
+    ORDER_FITTING,
+    ORDER_READY,
+    ORDER_RECEIVED,
+    ORDER_SENT_TO_LAB,
+    ORDER_STATUS_CHOICES,
     STOCK_ENTRY_TYPE_CHOICES,
+    Order,
+    OrderLine,
+    OrderStatusEvent,
+    PendingSourcing,
     PosPayment,
     Prescription,
     Product,
@@ -1438,12 +1453,69 @@ def validate_pos_sale_item(product, variant):
     return issues
 
 
+def prescription_snapshot(prescription):
+    """Freeze the exact optical version attached to a fulfillment line."""
+    if prescription is None:
+        return {}
+    return {
+        "id": prescription.pk,
+        "reference": prescription.reference,
+        "prescription_date": prescription.prescription_date.isoformat(),
+        "source": prescription.source,
+        "notes": prescription.notes,
+        "od_sph": str(prescription.od_sph) if prescription.od_sph is not None else None,
+        "od_cyl": str(prescription.od_cyl) if prescription.od_cyl is not None else None,
+        "od_axis": prescription.od_axis,
+        "od_add": str(prescription.od_add) if prescription.od_add is not None else None,
+        "os_sph": str(prescription.os_sph) if prescription.os_sph is not None else None,
+        "os_cyl": str(prescription.os_cyl) if prescription.os_cyl is not None else None,
+        "os_axis": prescription.os_axis,
+        "os_add": str(prescription.os_add) if prescription.os_add is not None else None,
+        "pd": str(prescription.pd) if prescription.pd is not None else None,
+        "supersedes_id": prescription.supersedes_id,
+        "supersedes_reference": (
+            prescription.supersedes.reference
+            if prescription.supersedes_id
+            else None
+        ),
+    }
+
+
+def external_prescription_issues(request, branch, customer, prescription):
+    """Validate clinical access and customer/branch match for a lens line."""
+    issues = []
+    if prescription is None:
+        issues.append("Attach the saved external prescription for this line.")
+        return issues
+    if prescription.source != Prescription.SOURCE_EXTERNAL:
+        issues.append("Only a saved external prescription can be linked to sourcing.")
+    if customer is None:
+        issues.append("Select a customer before linking a prescription.")
+    elif prescription.customer_id != customer.pk:
+        issues.append("The selected prescription belongs to another customer.")
+    if prescription.branch_id != branch.pk:
+        raise PermissionDenied("Prescriptions are scoped to their recording branch.")
+    if not has_explicit_prescription_permission(request.user, "view_prescription"):
+        raise PermissionDenied("You are not authorized to link prescriptions.")
+    return issues
+
+
 class PosQuoteLineSerializer(serializers.Serializer):
     product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
     variant = serializers.PrimaryKeyRelatedField(
         queryset=ProductVariant.objects.all(), required=False, allow_null=True
     )
     quantity = PositiveWholeNumberField(min_value=1)
+    fulfillment = serializers.ChoiceField(
+        choices=FULFILLMENT_CHOICES, required=False, default=FULFILLMENT_IN_STOCK
+    )
+    prescription = serializers.PrimaryKeyRelatedField(
+        queryset=Prescription.objects.all(), required=False, allow_null=True
+    )
+    lab_or_supplier = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    expected_date = serializers.DateField(required=False, allow_null=True)
 
 
 class PosQuoteSerializer(serializers.Serializer):
@@ -1476,17 +1548,36 @@ class PosQuoteSerializer(serializers.Serializer):
         for line in lines:
             product = line["product"]
             variant = line.get("variant")
-            key = (product.pk, variant.pk if variant is not None else None)
+            prescription = line.get("prescription")
+            fulfillment = line.get("fulfillment", FULFILLMENT_IN_STOCK)
+            lab_or_supplier = (line.get("lab_or_supplier") or "").strip()
+            expected_date = line.get("expected_date")
+            key = (
+                product.pk,
+                variant.pk if variant is not None else None,
+                fulfillment,
+                prescription.pk if prescription is not None else None,
+                lab_or_supplier,
+                expected_date.isoformat() if expected_date else "",
+            )
             if key not in grouped:
                 grouped[key] = {
                     "product": product,
                     "variant": variant,
                     "quantity": 0,
+                    "fulfillment": fulfillment,
+                    "prescription": prescription,
+                    "lab_or_supplier": lab_or_supplier,
+                    "expected_date": expected_date,
                 }
                 order.append(key)
             grouped[key]["quantity"] += line["quantity"]
 
-        product_ids = [entry["product"].pk for entry in grouped.values()]
+        product_ids = [
+            entry["product"].pk
+            for entry in grouped.values()
+            if entry["fulfillment"] == FULFILLMENT_IN_STOCK
+        ]
         stock_rows = BranchStock.objects.filter(
             branch=branch, product_id__in=product_ids
         ).values_list("product_id", "variant_id", "quantity_on_hand")
@@ -1502,11 +1593,23 @@ class PosQuoteSerializer(serializers.Serializer):
             product = entry["product"]
             variant = entry["variant"]
             quantity = entry["quantity"]
+            prescription = entry["prescription"]
+            fulfillment = entry["fulfillment"]
+            expected_date = entry["expected_date"]
             issues = validate_pos_sale_item(product, variant)
 
             available = 0
-            if not issues:
-                available = stock_map.get(key, 0)
+            needs_sourcing = fulfillment == FULFILLMENT_EXTERNAL
+            if needs_sourcing:
+                issues.extend(
+                    external_prescription_issues(
+                        request, branch, attrs.get("customer"), prescription
+                    )
+                )
+            elif not issues:
+                available = stock_map.get(
+                    (product.pk, variant.pk if variant is not None else None), 0
+                )
                 if available < quantity:
                     issues.append(
                         f"Only {available} available at {branch.code}; "
@@ -1544,6 +1647,14 @@ class PosQuoteSerializer(serializers.Serializer):
                     "sku": variant.sku if variant is not None else product.sku,
                     "barcode": variant.barcode if variant is not None else product.barcode,
                     "quantity": quantity,
+                    "fulfillment": fulfillment,
+                    "needs_sourcing": needs_sourcing,
+                    "prescription": prescription.pk if prescription is not None else None,
+                    "prescription_reference": (
+                        prescription.reference if prescription is not None else None
+                    ),
+                    "lab_or_supplier": entry["lab_or_supplier"],
+                    "expected_date": expected_date.isoformat() if expected_date else None,
                     "available_quantity": available,
                     "sufficient": not issues,
                     "unit_price": str(price.quantize(Decimal("0.01"))),
@@ -1622,6 +1733,16 @@ class PosSaleLineSerializer(serializers.Serializer):
         queryset=ProductVariant.objects.all(), required=False, allow_null=True
     )
     quantity = PositiveWholeNumberField(min_value=1)
+    fulfillment = serializers.ChoiceField(
+        choices=FULFILLMENT_CHOICES, required=False, default=FULFILLMENT_IN_STOCK
+    )
+    prescription = serializers.PrimaryKeyRelatedField(
+        queryset=Prescription.objects.all(), required=False, allow_null=True
+    )
+    lab_or_supplier = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    expected_date = serializers.DateField(required=False, allow_null=True)
 
 
 class PosPaymentTenderSerializer(serializers.Serializer):
@@ -1669,6 +1790,27 @@ class PosFinalizeSerializer(serializers.Serializer):
             raise serializers.ValidationError({"customer": "Select an active customer."})
         if not attrs["lines"]:
             raise serializers.ValidationError({"lines": "Add at least one item."})
+        for index, line in enumerate(attrs["lines"], start=1):
+            prescription = line.get("prescription")
+            fulfillment = line.get("fulfillment", FULFILLMENT_IN_STOCK)
+            if fulfillment == FULFILLMENT_EXTERNAL:
+                issues = external_prescription_issues(
+                    request, branch, attrs["customer"], prescription
+                )
+                if issues:
+                    raise serializers.ValidationError(
+                        {"lines": [f"Line {index}: {issue}" for issue in issues]}
+                    )
+                line["prescription_snapshot"] = prescription_snapshot(prescription)
+                line["lab_or_supplier"] = (line.get("lab_or_supplier") or "").strip()
+            elif prescription is not None:
+                raise serializers.ValidationError(
+                    {
+                        "lines": [
+                            f"Line {index}: A prescription can only be attached to an externally sourced line."
+                        ]
+                    }
+                )
         if not attrs.get("payments"):
             if attrs.get("payment_method"):
                 attrs["payments"] = [
@@ -1712,6 +1854,170 @@ class PosBalanceCollectionSerializer(serializers.Serializer):
             request.user, attrs.get("branch")
         )
         return attrs
+
+
+class PendingSourcingSerializer(serializers.ModelSerializer):
+    item_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PendingSourcing
+        fields = [
+            "id",
+            "lab_or_supplier",
+            "requested_date",
+            "expected_date",
+            "status",
+            "received_at",
+            "received_quantity",
+            "stock_movement",
+            "item_name",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_item_name(self, obj):
+        item = obj.order_line
+        return (
+            item.variant.name
+            if item.variant_id
+            else item.product.name
+        )
+
+
+class OrderStatusEventSerializer(serializers.ModelSerializer):
+    actor_name = serializers.CharField(source="actor.full_name", read_only=True)
+
+    class Meta:
+        model = OrderStatusEvent
+        fields = [
+            "id",
+            "from_status",
+            "to_status",
+            "action",
+            "actor",
+            "actor_name",
+            "note",
+            "reference",
+            "created_at",
+        ]
+
+
+class OrderLineSerializer(serializers.ModelSerializer):
+    prescription_reference = serializers.SerializerMethodField()
+    prescription_snapshot = serializers.SerializerMethodField()
+    sourcing = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrderLine
+        fields = [
+            "id",
+            "invoice_line",
+            "line_number",
+            "product",
+            "variant",
+            "quantity",
+            "fulfillment",
+            "prescription",
+            "prescription_reference",
+            "prescription_snapshot",
+            "lab_or_supplier",
+            "requested_date",
+            "expected_date",
+            "stock_deducted",
+            "sourced_stock_posted",
+            "sourcing",
+        ]
+
+    def get_prescription_reference(self, obj):
+        return obj.prescription.reference if obj.prescription_id else None
+
+    def get_prescription_snapshot(self, obj):
+        request = self.context.get("request")
+        if request is None or not has_explicit_prescription_permission(
+            request.user, "view_prescription"
+        ):
+            return None
+        return obj.prescription_snapshot
+
+    def get_sourcing(self, obj):
+        sourcing = getattr(obj, "sourcing", None)
+        if sourcing is None:
+            return None
+        return PendingSourcingSerializer(sourcing).data
+
+
+class OrderSerializer(serializers.ModelSerializer):
+    invoice_number = serializers.CharField(source="invoice.invoice_number", read_only=True)
+    invoice_total = serializers.DecimalField(
+        source="invoice.total", max_digits=14, decimal_places=2, read_only=True
+    )
+    invoice_paid = serializers.DecimalField(
+        source="invoice.paid", max_digits=14, decimal_places=2, read_only=True
+    )
+    invoice_balance = serializers.SerializerMethodField()
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    branch_code = serializers.CharField(source="branch.code", read_only=True)
+    elapsed_days = serializers.SerializerMethodField()
+    lines = OrderLineSerializer(many=True, read_only=True)
+    events = OrderStatusEventSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Order
+        fields = [
+            "id",
+            "branch",
+            "branch_code",
+            "invoice",
+            "invoice_number",
+            "invoice_total",
+            "invoice_paid",
+            "invoice_balance",
+            "customer",
+            "customer_name",
+            "sales_executive",
+            "created_by",
+            "status",
+            "requested_at",
+            "expected_date",
+            "sent_to_lab_at",
+            "received_at",
+            "fitting_at",
+            "ready_at",
+            "delivered_at",
+            "updated_at",
+            "elapsed_days",
+            "lines",
+            "events",
+        ]
+
+    def get_invoice_balance(self, obj):
+        return str(obj.invoice.total - obj.invoice.paid)
+
+    def get_elapsed_days(self, obj):
+        from django.utils import timezone
+
+        end = obj.delivered_at or timezone.now()
+        return max((end - obj.requested_at).days, 0)
+
+
+class OrderActionSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    status = serializers.ChoiceField(
+        choices=ORDER_STATUS_CHOICES, required=False
+    )
+    lab_or_supplier = serializers.CharField(
+        max_length=120, required=False, allow_blank=True
+    )
+    expected_date = serializers.DateField(required=False, allow_null=True)
+    received_quantity = PositiveWholeNumberField(min_value=1, required=False)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        required=False, allow_blank=True, default=""
+    )
+    payments = PosPaymentTenderSerializer(many=True, required=False)
+    retry_uuid = serializers.UUIDField()
 
 
 class OpticoTokenObtainPairSerializer(TokenObtainPairSerializer):

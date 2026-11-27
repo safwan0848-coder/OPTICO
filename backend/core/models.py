@@ -28,6 +28,36 @@ STOCK_ENTRY_TYPE_CHOICES = [
     choice for choice in ENTRY_TYPE_CHOICES if choice[0] != ENTRY_SALE
 ]
 
+FULFILLMENT_IN_STOCK = "in_stock"
+FULFILLMENT_EXTERNAL = "external_sourcing"
+FULFILLMENT_CHOICES = [
+    (FULFILLMENT_IN_STOCK, "In stock"),
+    (FULFILLMENT_EXTERNAL, "External sourcing"),
+]
+
+ORDER_AWAITING_SOURCING = "awaiting_sourcing"
+ORDER_SENT_TO_LAB = "sent_to_lab"
+ORDER_RECEIVED = "received"
+ORDER_FITTING = "fitting"
+ORDER_READY = "ready"
+ORDER_DELIVERED = "delivered"
+ORDER_STATUS_CHOICES = [
+    (ORDER_AWAITING_SOURCING, "Awaiting Sourcing"),
+    (ORDER_SENT_TO_LAB, "Sent to Lab"),
+    (ORDER_RECEIVED, "Received"),
+    (ORDER_FITTING, "Fitting"),
+    (ORDER_READY, "Ready"),
+    (ORDER_DELIVERED, "Delivered"),
+]
+ALLOWED_ORDER_TRANSITIONS = {
+    ORDER_AWAITING_SOURCING: {ORDER_SENT_TO_LAB},
+    ORDER_SENT_TO_LAB: {ORDER_RECEIVED},
+    ORDER_RECEIVED: {ORDER_FITTING},
+    ORDER_FITTING: {ORDER_READY},
+    ORDER_READY: {ORDER_DELIVERED},
+    ORDER_DELIVERED: set(),
+}
+
 
 def normalize_phone_number(value):
     """Reduce a phone number to comparable digits for chain-wide lookup."""
@@ -605,3 +635,171 @@ class Prescription(models.Model):
     @property
     def reference(self):
         return f"RX-{self.pk:06d}"
+
+
+class Order(models.Model):
+    """Fulfillment header created for invoices that need external sourcing.
+
+    Invoice, payment and catalog snapshots remain immutable; every fulfillment
+    state change lives here and on the related order rows.
+    """
+
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="orders"
+    )
+    invoice = models.OneToOneField(
+        PosInvoice, on_delete=models.PROTECT, related_name="order"
+    )
+    customer = models.ForeignKey(
+        Customer, on_delete=models.PROTECT, related_name="orders"
+    )
+    sales_executive = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="orders_executed"
+    )
+    created_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="orders_created"
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=ORDER_STATUS_CHOICES,
+        default=ORDER_AWAITING_SOURCING,
+    )
+    requested_at = models.DateTimeField(auto_now_add=True)
+    expected_date = models.DateField(null=True, blank=True)
+    sent_to_lab_at = models.DateTimeField(null=True, blank=True)
+    received_at = models.DateTimeField(null=True, blank=True)
+    fitting_at = models.DateTimeField(null=True, blank=True)
+    ready_at = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        ordering = ["-requested_at", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "status", "-requested_at"]),
+            models.Index(fields=["customer", "-requested_at"]),
+            models.Index(fields=["invoice"]),
+        ]
+
+    def __str__(self):
+        return f"Order {self.pk} - {self.invoice.invoice_number} ({self.status})"
+
+
+class OrderLine(models.Model):
+    """One invoice line mirrored into the fulfillment workflow."""
+
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="lines")
+    invoice_line = models.OneToOneField(
+        PosInvoiceLine, on_delete=models.PROTECT, related_name="order_line"
+    )
+    line_number = models.PositiveSmallIntegerField()
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="order_lines"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="order_lines",
+    )
+    quantity = models.PositiveIntegerField()
+    fulfillment = models.CharField(max_length=24, choices=FULFILLMENT_CHOICES)
+    prescription = models.ForeignKey(
+        Prescription,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="order_lines",
+    )
+    prescription_snapshot = models.JSONField(default=dict)
+    lab_or_supplier = models.CharField(max_length=120, blank=True, default="")
+    requested_date = models.DateField(null=True, blank=True)
+    expected_date = models.DateField(null=True, blank=True)
+    stock_deducted = models.BooleanField(default=False)
+    sourced_stock_posted = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["order_id", "line_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "line_number"], name="uniq_order_line_number"
+            )
+        ]
+
+    def __str__(self):
+        return f"Order {self.order_id} line {self.line_number} ({self.fulfillment})"
+
+
+class PendingSourcing(models.Model):
+    """One externally sourced line awaiting lab receipt and stock issue."""
+
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="pending_sourcings"
+    )
+    order = models.ForeignKey(
+        Order, on_delete=models.PROTECT, related_name="sourcings"
+    )
+    order_line = models.OneToOneField(
+        OrderLine, on_delete=models.PROTECT, related_name="sourcing"
+    )
+    lab_or_supplier = models.CharField(max_length=120, blank=True, default="")
+    requested_date = models.DateField(null=True, blank=True)
+    expected_date = models.DateField(null=True, blank=True)
+    status = models.CharField(
+        max_length=32,
+        choices=ORDER_STATUS_CHOICES,
+        default=ORDER_AWAITING_SOURCING,
+    )
+    received_at = models.DateTimeField(null=True, blank=True)
+    received_quantity = models.PositiveIntegerField(default=0)
+    stock_movement = models.ForeignKey(
+        StockMovement,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="sourced_lines",
+    )
+    created_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="sourcings_created"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        ordering = ["-requested_date", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "status", "-requested_date"]),
+            models.Index(fields=["order", "status"]),
+        ]
+
+    def __str__(self):
+        return f"Sourcing {self.pk} - {self.lab_or_supplier or 'Unassigned'} ({self.status})"
+
+
+class OrderStatusEvent(models.Model):
+    """Replay-safe audit trail for staff fulfillment updates."""
+
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="events")
+    from_status = models.CharField(max_length=32, blank=True, default="")
+    to_status = models.CharField(max_length=32, choices=ORDER_STATUS_CHOICES)
+    action = models.CharField(max_length=24, default="status")
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="order_status_events"
+    )
+    note = models.TextField(blank=True, default="")
+    reference = models.CharField(max_length=120, blank=True, default="")
+    request_fingerprint = models.CharField(max_length=64)
+    retry_uuid = models.UUIDField(unique=True, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["order", "created_at"])]
+
+    def __str__(self):
+        return f"{self.order_id}: {self.from_status or '-'} -> {self.to_status}"

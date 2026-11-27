@@ -71,7 +71,12 @@ export default function AppShell({ children, contentClassName = "" }) {
           )}
 
           <p className="app-nav-heading">Operations</p>
-          <span className="app-nav-link app-nav-link-disabled">Orders</span>
+          <NavLink to="/orders" end className={navClass}>
+            Pending Orders
+          </NavLink>
+          <NavLink to="/orders/lab" className={navClass}>
+            Lab Orders
+          </NavLink>
           <NavLink to="/pos" className={navClass}>
             Billing &amp; POS
           </NavLink>
@@ -118,6 +123,12 @@ export default function AppShell({ children, contentClassName = "" }) {
             </NavLink>
             <NavLink to="/customers" end className={navClass}>
               Customers
+            </NavLink>
+            <NavLink to="/orders" end className={navClass}>
+              Orders
+            </NavLink>
+            <NavLink to="/orders/lab" className={navClass}>
+              Lab Orders
             </NavLink>
             <NavLink to="/pos" className={navClass}>
               Billing &amp; POS

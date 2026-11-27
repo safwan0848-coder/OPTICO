@@ -46,6 +46,23 @@ urlpatterns = [
         views.PosInvoicePaymentView.as_view(),
         name="pos-invoice-payment",
     ),
+    path("orders/", views.OrderListView.as_view(), name="order-list"),
+    path("orders/<int:pk>/", views.OrderDetailView.as_view(), name="order-detail"),
+    path(
+        "orders/<int:pk>/status/",
+        views.OrderStatusUpdateView.as_view(),
+        name="order-status",
+    ),
+    path(
+        "orders/<int:pk>/receive/",
+        views.OrderReceiveView.as_view(),
+        name="order-receive",
+    ),
+    path(
+        "orders/<int:pk>/deliver/",
+        views.OrderDeliverView.as_view(),
+        name="order-deliver",
+    ),
     path("stock/", views.StockListView.as_view(), name="stock-list"),
     path("stock/items/", views.StockItemLookupView.as_view(), name="stock-item-lookup"),
     path("stock/balance/", views.StockBalanceView.as_view(), name="stock-balance"),

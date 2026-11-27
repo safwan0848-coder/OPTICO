@@ -12,6 +12,8 @@ import PrescriptionFormPage from "./pages/PrescriptionForm";
 import ProductFormPage from "./pages/ProductForm";
 import ProductDetailsPage from "./pages/ProductDetails";
 import PosCheckoutPage from "./pages/PosCheckout";
+import OrdersPage from "./pages/Orders";
+import OrderDetailsPage from "./pages/OrderDetails";
 import StockPage from "./pages/Stock";
 import StockEntryPage from "./pages/StockEntry";
 import StockHistoryPage from "./pages/StockHistory";
@@ -90,6 +92,18 @@ function AppRoutes() {
         <Route
           path="/pos"
           element={protect(<PosCheckoutPage />)}
+        />
+        <Route
+          path="/orders"
+          element={protect(<OrdersPage mode="pending" />)}
+        />
+        <Route
+          path="/orders/lab"
+          element={protect(<OrdersPage mode="lab" />)}
+        />
+        <Route
+          path="/orders/:id"
+          element={protect(<OrderDetailsPage />)}
         />
         <Route
           path="/stock"

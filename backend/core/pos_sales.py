@@ -14,6 +14,12 @@ from .models import (
     BranchInvoiceSequence,
     BranchStock,
     ENTRY_SALE,
+    FULFILLMENT_EXTERNAL,
+    FULFILLMENT_IN_STOCK,
+    ORDER_AWAITING_SOURCING,
+    Order,
+    OrderLine,
+    PendingSourcing,
     PosInvoice,
     PosInvoiceLine,
     PosPaymentBatch,
@@ -59,11 +65,19 @@ def fingerprint(data, actor):
             for payment in data["payments"]
         ],
         "operator": actor.pk,
+        # Sortable string keys avoid comparing None with integer variant IDs in
+        # mixed frame/lens carts.
         "lines": sorted(
             (
                 line["product"].pk,
-                line["variant"].pk if line.get("variant") else None,
+                f"v{line['variant'].pk}" if line.get("variant") else "-",
                 line["quantity"],
+                line.get("fulfillment", FULFILLMENT_IN_STOCK),
+                line.get("prescription").pk if line.get("prescription") else 0,
+                (line.get("lab_or_supplier") or "").strip(),
+                line.get("expected_date").isoformat()
+                if line.get("expected_date")
+                else "",
             )
             for line in data["lines"]
         ),
@@ -253,31 +267,53 @@ def finalize_sale(data, actor):
                     issues = validate_pos_sale_item(product, variant)
                     if issues:
                         raise ValidationError({"lines": issues})
-                    pair = (product.pk, variant.pk if variant else None)
-                    if pair not in line_specs:
-                        line_specs[pair] = {
+                    fulfillment = line.get("fulfillment", FULFILLMENT_IN_STOCK)
+                    prescription = line.get("prescription")
+                    lab_or_supplier = (line.get("lab_or_supplier") or "").strip()
+                    expected_date = line.get("expected_date")
+                    spec_key = (
+                        product.pk,
+                        f"v{variant.pk}" if variant else "-",
+                        fulfillment,
+                        prescription.pk if prescription else 0,
+                        lab_or_supplier,
+                        expected_date.isoformat() if expected_date else "",
+                    )
+                    if spec_key not in line_specs:
+                        line_specs[spec_key] = {
                             "product": product,
                             "variant": variant,
                             "quantity": 0,
+                            "fulfillment": fulfillment,
+                            "prescription": prescription,
+                            "prescription_snapshot": line.get(
+                                "prescription_snapshot", {}
+                            ),
+                            "lab_or_supplier": lab_or_supplier,
+                            "expected_date": expected_date,
+                            "spec_key": spec_key,
                         }
-                    line_specs[pair]["quantity"] += line["quantity"]
+                    line_specs[spec_key]["quantity"] += line["quantity"]
 
                 # Lock balance rows in stable order and recheck the retry key after
                 # locks, so concurrent requests with the same UUID replay safely.
+                # Externally sourced lines never consume branch stock here.
                 stock_rows = {}
-                for pair in sorted(line_specs):
-                    spec = line_specs[pair]
+                for spec_key in sorted(line_specs):
+                    spec = line_specs[spec_key]
+                    if spec["fulfillment"] != FULFILLMENT_IN_STOCK:
+                        continue
                     row = (
                         BranchStock.objects.select_for_update()
                         .filter(
                             branch_id=locked_branch.pk,
-                            product_id=pair[0],
-                            variant_id=pair[1],
+                            product_id=spec["product"].pk,
+                            variant_id=spec["variant"].pk if spec["variant"] else None,
                         )
                         .order_by("pk")
                         .first()
                     )
-                    stock_rows[pair] = row
+                    stock_rows[spec_key] = row
                     available = row.quantity_on_hand if row else 0
                     if available < spec["quantity"]:
                         raise StockUnavailable(
@@ -286,8 +322,8 @@ def finalize_sale(data, actor):
                                     f"Only {available} available at {locked_branch.code}; "
                                     f"{spec['quantity']} requested."
                                 ),
-                                "product": pair[0],
-                                "variant": pair[1],
+                                "product": spec["product"].pk,
+                                "variant": spec["variant"].pk if spec["variant"] else None,
                             }
                         )
 
@@ -377,6 +413,29 @@ def finalize_sale(data, actor):
                         "payment_reference_required": list(rules["payment_reference_required"]),
                     },
                 )
+                external_specs = [
+                    snapshot
+                    for snapshot in snapshots
+                    if snapshot["fulfillment"] == FULFILLMENT_EXTERNAL
+                ]
+                order = None
+                if external_specs:
+                    expected_dates = [
+                        snapshot["expected_date"]
+                        for snapshot in external_specs
+                        if snapshot["expected_date"]
+                    ]
+                    order = Order.objects.create(
+                        branch=locked_branch,
+                        invoice=invoice,
+                        customer=data["customer"],
+                        sales_executive=data["sales_executive"],
+                        created_by=actor,
+                        status=ORDER_AWAITING_SOURCING,
+                        expected_date=min(expected_dates) if expected_dates else None,
+                        retry_uuid=uuid.uuid5(key, f"order:{invoice.pk}"),
+                        request_fingerprint=request_fingerprint,
+                    )
                 for position, snapshot in enumerate(snapshots, start=1):
                     line = PosInvoiceLine.objects.create(
                         invoice=invoice,
@@ -395,23 +454,62 @@ def finalize_sale(data, actor):
                         line_total=snapshot["line_total"],
                         price_source=snapshot["price_source"],
                     )
-                    pair = (snapshot["product"].pk, snapshot["variant"].pk if snapshot["variant"] else None)
-                    stock = stock_rows[pair]
-                    stock.quantity_on_hand -= snapshot["quantity"]
-                    stock.save(update_fields=["quantity_on_hand", "updated_at"])
-                    StockMovement.objects.create(
-                        branch=locked_branch,
-                        product=snapshot["product"],
-                        variant=snapshot["variant"],
-                        entry_type=ENTRY_SALE,
-                        quantity_added=0,
-                        quantity_removed=snapshot["quantity"],
-                        balance_after=stock.quantity_on_hand,
-                        reference=invoice_number,
-                        note=f"Finalized POS sale {invoice_number}, line {line.line_number}.",
-                        actor=actor,
-                        idempotency_key=f"pos:{key}:{line.line_number}",
-                    )
+                    stock_deducted = False
+                    if snapshot["fulfillment"] == FULFILLMENT_IN_STOCK:
+                        stock = stock_rows[snapshot["spec_key"]]
+                        stock.quantity_on_hand -= snapshot["quantity"]
+                        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+                        StockMovement.objects.create(
+                            branch=locked_branch,
+                            product=snapshot["product"],
+                            variant=snapshot["variant"],
+                            entry_type=ENTRY_SALE,
+                            quantity_added=0,
+                            quantity_removed=snapshot["quantity"],
+                            balance_after=stock.quantity_on_hand,
+                            reference=invoice_number,
+                            note=f"Finalized POS sale {invoice_number}, line {line.line_number}.",
+                            actor=actor,
+                            idempotency_key=f"pos:{key}:{line.line_number}",
+                        )
+                        stock_deducted = True
+                    if order is not None:
+                        order_line = OrderLine.objects.create(
+                            order=order,
+                            invoice_line=line,
+                            line_number=line.line_number,
+                            product=snapshot["product"],
+                            variant=snapshot["variant"],
+                            quantity=snapshot["quantity"],
+                            fulfillment=snapshot["fulfillment"],
+                            prescription=snapshot["prescription"],
+                            prescription_snapshot=snapshot["prescription_snapshot"],
+                            lab_or_supplier=snapshot["lab_or_supplier"],
+                            requested_date=timezone.localdate(),
+                            expected_date=snapshot["expected_date"],
+                            stock_deducted=stock_deducted,
+                            sourced_stock_posted=False,
+                        )
+                        if snapshot["fulfillment"] == FULFILLMENT_EXTERNAL:
+                            sourcing_fingerprint = hashlib.sha256(
+                                f"{request_fingerprint}:{order_line.pk}:{key}".encode()
+                            ).hexdigest()
+                            PendingSourcing.objects.create(
+                                branch=locked_branch,
+                                order=order,
+                                order_line=order_line,
+                                lab_or_supplier=(
+                                    snapshot["lab_or_supplier"] or "Unassigned"
+                                ),
+                                requested_date=timezone.localdate(),
+                                expected_date=snapshot["expected_date"],
+                                status=ORDER_AWAITING_SOURCING,
+                                created_by=actor,
+                                retry_uuid=uuid.uuid5(
+                                    key, f"sourcing:{order_line.pk}"
+                                ),
+                                request_fingerprint=sourcing_fingerprint,
+                            )
                 _save_payment_batch(
                     invoice,
                     sale_payments,

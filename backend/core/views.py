@@ -18,7 +18,11 @@ from .models import (
     BranchStock,
     Customer,
     ENTRY_TYPE_CHOICES,
+    ORDER_DELIVERED,
+    ORDER_RECEIVED,
+    ORDER_STATUS_CHOICES,
     STOCK_ENTRY_TYPE_CHOICES,
+    Order,
     Prescription,
     Product,
     ProductVariant,
@@ -44,6 +48,8 @@ from .serializers import (
     ProductVariantSerializer,
     ProductSerializer,
     OpticoTokenObtainPairSerializer,
+    OrderActionSerializer,
+    OrderSerializer,
     PosQuoteSerializer,
     PosFinalizeSerializer,
     PosBalanceCollectionSerializer,
@@ -55,6 +61,7 @@ from .serializers import (
     StockSerializer,
     UserSerializer,
 )
+from .order_service import deliver_order, transition_order
 from .pos_sales import (
     collect_invoice_balance,
     finalize_sale,
@@ -567,6 +574,126 @@ class PosInvoicePaymentView(APIView):
         )
         return Response(
             invoice_payload(invoice, replayed=replayed),
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+def order_queryset_for(user, raw_branch=None):
+    """Scope fulfillment reads to the caller's assigned or selected branch."""
+    scope, branch_id = resolve_branch_filter(user, raw_branch)
+    queryset = Order.objects.select_related(
+        "branch",
+        "invoice",
+        "customer",
+        "sales_executive",
+        "created_by",
+    ).prefetch_related(
+        "lines__product",
+        "lines__variant",
+        "lines__prescription",
+        "lines__sourcing",
+        "events__actor",
+    )
+    if scope == "single":
+        queryset = queryset.filter(branch_id=branch_id)
+    return queryset
+
+
+class OrderListView(generics.ListAPIView):
+    """Branch-scoped pending order queue."""
+
+    serializer_class = OrderSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        params = self.request.query_params
+        queryset = order_queryset_for(self.request.user, params.get("branch"))
+        status_value = (params.get("status") or "").strip()
+        if status_value:
+            if status_value not in dict(ORDER_STATUS_CHOICES):
+                raise ValidationError({"status": "Unknown order status."})
+            queryset = queryset.filter(status=status_value)
+        elif params.get("include_delivered") != "true":
+            queryset = queryset.exclude(status=ORDER_DELIVERED)
+
+        customer_id = parse_positive_id(params.get("customer"), "customer")
+        if customer_id is not None:
+            queryset = queryset.filter(customer_id=customer_id)
+        invoice_id = parse_positive_id(params.get("invoice"), "invoice")
+        if invoice_id is not None:
+            queryset = queryset.filter(invoice_id=invoice_id)
+        return queryset.order_by("-requested_at", "-id")
+
+
+class OrderDetailView(generics.RetrieveAPIView):
+    serializer_class = OrderSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return order_queryset_for(self.request.user)
+
+
+class OrderStatusUpdateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        serializer = OrderActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if not data.get("status"):
+            raise ValidationError({"status": "Select the next order status."})
+        branch = resolve_stock_branch_for_write(request.user, data.get("branch"))
+        order, replayed = transition_order(
+            pk, branch, data["status"], data, request.user
+        )
+        payload = dict(OrderSerializer(order, context={"request": request}).data)
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+class OrderReceiveView(APIView):
+    """Post sourced stock once and move the order to Received."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request, pk):
+        serializer = OrderActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        branch = resolve_stock_branch_for_write(request.user, data.get("branch"))
+        order, replayed = transition_order(
+            pk, branch, ORDER_RECEIVED, data, request.user
+        )
+        payload = dict(OrderSerializer(order, context={"request": request}).data)
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+class OrderDeliverView(APIView):
+    """Collect any invoice balance through POS, then record final delivery."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        serializer = OrderActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        branch = resolve_stock_branch_for_write(request.user, data.get("branch"))
+        order, replayed = deliver_order(pk, branch, data, request.user)
+        invoice = PosInvoice.objects.select_related(
+            "branch", "customer", "sales_executive", "operator"
+        ).prefetch_related("lines", "payments").get(pk=order.invoice_id)
+        payload = dict(OrderSerializer(order, context={"request": request}).data)
+        payload["invoice"] = invoice_payload(invoice, replayed=replayed)
+        payload["replayed"] = replayed
+        return Response(
+            payload,
             status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
         )
 

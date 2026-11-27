@@ -11,14 +11,20 @@ import {
   normalizePhone,
 } from "../customerHelpers";
 import {
+  FULFILLMENT_EXTERNAL,
+  FULFILLMENT_IN_STOCK,
   buildQuotePayload,
   cartKey,
   formatCurrency,
+  formatOrderDate,
   parseApiError,
   phoneForLookup,
   rankStockProducts,
+  saleLineFingerprint,
+  saleLinePayload,
   sellableItems,
 } from "../posHelpers";
+import { getPrescriptionCapabilities } from "../prescriptionHelpers";
 
 const EMPTY_REGISTER = { name: "", phone: "", email: "", address: "", branch: "" };
 const EMPTY_DUPLICATES = { checked: false, exact: [], possible: [], acknowledged: false };
@@ -29,6 +35,15 @@ function paymentMethodLabel(method) {
 
 function newTender(method = "cash", amount = "") {
   return { method, amount: String(amount), reference: "" };
+}
+
+/** Client-side guard that mirrors the server's external-line requirement. */
+function externalLineIssue(line) {
+  if (line.fulfillment !== FULFILLMENT_EXTERNAL) return "";
+  if (!line.prescription) {
+    return "Select a saved external prescription before finalizing.";
+  }
+  return "";
 }
 
 function initials(name) {
@@ -44,6 +59,8 @@ export default function PosCheckoutPage() {
   const navigate = useNavigate();
   const user = useMemo(() => getStoredUser(), []);
   const capabilities = getCustomerCapabilities(user);
+  const prescriptionCapabilities = getPrescriptionCapabilities(user);
+  const canLinkPrescriptions = prescriptionCapabilities.canView;
   const isSuperAdmin = Boolean(capabilities.isSuperAdmin || user?.is_superuser);
   const assignedBranchCode = user?.branch?.code || "";
 
@@ -77,6 +94,10 @@ export default function PosCheckoutPage() {
   const [quoteKey, setQuoteKey] = useState("");
   const [quoting, setQuoting] = useState(false);
   const [quoteError, setQuoteError] = useState("");
+  const [prescriptions, setPrescriptions] = useState([]);
+  const [prescriptionsLoading, setPrescriptionsLoading] = useState(false);
+  const [prescriptionError, setPrescriptionError] = useState("");
+  const [finalizedOrderId, setFinalizedOrderId] = useState(null);
   const [salesExecutives, setSalesExecutives] = useState([]);
   const [salesExecutiveId, setSalesExecutiveId] = useState("");
   const [executiveError, setExecutiveError] = useState("");
@@ -176,6 +197,46 @@ export default function PosCheckoutPage() {
   }, [branchReady, isSuperAdmin, sellingBranchCode, navigate, user?.email]);
 
   useEffect(() => {
+    if (!customer?.id || !branchReady || !canLinkPrescriptions) {
+      setPrescriptions([]);
+      setPrescriptionError("");
+      return undefined;
+    }
+    let active = true;
+    const params = { customer: customer.id };
+    if (isSuperAdmin) params.branch = sellingBranchCode;
+    setPrescriptionsLoading(true);
+    api
+      .get("/prescriptions/", { params })
+      .then(({ data }) => {
+        if (!active) return;
+        const eligible = (data || []).filter(
+          (record) => record.source === "external",
+        );
+        setPrescriptions(eligible);
+        setPrescriptionError("");
+      })
+      .catch((err) => {
+        if (active) {
+          fail(err, "Eligible prescriptions could not be loaded.", setPrescriptionError);
+        }
+      })
+      .finally(() => {
+        if (active) setPrescriptionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    customer?.id,
+    branchReady,
+    canLinkPrescriptions,
+    isSuperAdmin,
+    sellingBranchCode,
+    navigate,
+  ]);
+
+  useEffect(() => {
     function onKeyDown(event) {
       if (event.key === "F2") {
         event.preventDefault();
@@ -203,11 +264,7 @@ export default function PosCheckoutPage() {
       JSON.stringify({
         branch: sellingBranchCode,
         customer: customer?.id || null,
-        lines: cartLines.map((line) => [
-          line.productId,
-          line.variantId,
-          line.quantity,
-        ]),
+        lines: cartLines.map(saleLineFingerprint),
       }),
     [cartLines, customer, sellingBranchCode],
   );
@@ -221,8 +278,19 @@ export default function PosCheckoutPage() {
     setInitialTenders([newTender()]);
   }
 
-  function addItemToCart(product, variantId, quantity = 1) {
+  function addItemToCart(
+    product,
+    variantId,
+    quantity = 1,
+    fulfillment = FULFILLMENT_IN_STOCK,
+  ) {
     if (invoice) return false;
+    if (fulfillment === FULFILLMENT_EXTERNAL && !canLinkPrescriptions) {
+      setSearchError(
+        "A prescription view permission is required before an item can be sourced externally.",
+      );
+      return false;
+    }
     const item = sellableItems(product).find(
       (entry) => (entry.variantId || null) === (variantId || null),
     );
@@ -238,16 +306,19 @@ export default function PosCheckoutPage() {
       setSearchError("Select the exact variant before adding this product.");
       return false;
     }
-    if (item.available < quantity) {
+    if (fulfillment === FULFILLMENT_IN_STOCK && item.available < quantity) {
       setSearchError(
         `Only ${item.available} available at ${sellingBranchCode || "your branch"}.`,
       );
       return false;
     }
 
-    const key = cartKey(product.id, item.variantId);
+    const key = cartKey(product.id, item.variantId, fulfillment);
     const alreadyInCart = cart[key]?.quantity || 0;
-    if (alreadyInCart + quantity > item.available) {
+    if (
+      fulfillment === FULFILLMENT_IN_STOCK &&
+      alreadyInCart + quantity > item.available
+    ) {
       setSearchError(
         `Only ${item.available} available at ${sellingBranchCode || "your branch"}; ${alreadyInCart} already in cart.`,
       );
@@ -265,9 +336,17 @@ export default function PosCheckoutPage() {
         barcode: item.barcode,
         available: item.available,
         quantity: (current[key]?.quantity || 0) + quantity,
+        fulfillment,
+        prescription: null,
+        lab_or_supplier: "",
+        expected_date: "",
       },
     }));
-    setNotice(`${product.name}${item.variantId ? ` · ${item.name}` : ""} added.`);
+    setNotice(
+      `${product.name}${item.variantId ? ` · ${item.name}` : ""} added${
+        fulfillment === FULFILLMENT_EXTERNAL ? " for external sourcing" : ""
+      }.`,
+    );
     setSearchError("");
     invalidateQuote();
     return true;
@@ -348,7 +427,7 @@ export default function PosCheckoutPage() {
       removeLine(key);
       return;
     }
-    if (next > line.available) {
+    if (line.fulfillment === FULFILLMENT_IN_STOCK && next > line.available) {
       setNotice(`Only ${line.available} available at ${sellingBranchCode}.`);
       return;
     }
@@ -356,6 +435,41 @@ export default function PosCheckoutPage() {
       ...current,
       [key]: { ...current[key], quantity: next },
     }));
+    invalidateQuote();
+  }
+
+  function updateLine(key, field, value) {
+    if (invoice) return;
+    setCart((current) =>
+      current[key] ? { ...current, [key]: { ...current[key], [field]: value } } : current,
+    );
+    invalidateQuote();
+  }
+
+  function setLineFulfillment(key, fulfillment) {
+    if (invoice) return;
+    const line = cart[key];
+    if (!line || line.fulfillment === fulfillment) return;
+    if (fulfillment === FULFILLMENT_EXTERNAL && !canLinkPrescriptions) {
+      setQuoteError(
+        "A prescription view permission is required before an item can be sourced externally.",
+      );
+      return;
+    }
+    const nextKey = cartKey(line.productId, line.variantId, fulfillment);
+    setCart((current) => {
+      const next = { ...current };
+      delete next[key];
+      next[nextKey] = {
+        ...line,
+        fulfillment,
+        prescription: null,
+        lab_or_supplier: "",
+        expected_date: "",
+      };
+      return next;
+    });
+    setQuoteError("");
     invalidateQuote();
   }
 
@@ -425,11 +539,7 @@ export default function PosCheckoutPage() {
         JSON.stringify({
           branch: sellingBranchCode,
           customer: customer?.id || null,
-          lines: cartLines.map((line) => [
-            line.productId,
-            line.variantId,
-            line.quantity,
-          ]),
+          lines: cartLines.map(saleLineFingerprint),
         }),
       );
       setQuoteError("");
@@ -443,8 +553,12 @@ export default function PosCheckoutPage() {
 
   async function finalizeSale() {
     if (finalizing || !quoteIsFresh || !quote?.finalization_enabled) return;
-    if (cartLines.length === 0 || quote.status === "blocked") {
-      setFinalizeError("Resolve cart availability before finalizing.");
+    if (cartLines.length === 0 || quoteHasIssues) {
+      setFinalizeError("Resolve the quote issues before finalizing.");
+      return;
+    }
+    if (cartIssues.length > 0) {
+      setFinalizeError(cartIssues[0]);
       return;
     }
     if (!customer?.id) {
@@ -475,11 +589,7 @@ export default function PosCheckoutPage() {
     const payload = {
       customer: customer.id,
       sales_executive: Number(salesExecutiveId),
-      lines: cartLines.map((line) => ({
-        product: line.productId,
-        ...(line.variantId ? { variant: line.variantId } : {}),
-        quantity: line.quantity,
-      })),
+      lines: cartLines.map(saleLinePayload),
       payments,
       retry_uuid: requestKey,
     };
@@ -501,6 +611,20 @@ export default function PosCheckoutPage() {
           : [newTender(data.rules_snapshot?.payment_methods?.[0] || "cash")],
       );
       setBalanceRetryUuid("");
+      setFinalizedOrderId(null);
+      if (cartLines.some((line) => line.fulfillment === FULFILLMENT_EXTERNAL)) {
+        try {
+          const params = { invoice: data.id };
+          if (isSuperAdmin) params.branch = sellingBranchCode;
+          const { data: orders } = await api.get("/orders/", { params });
+          setFinalizedOrderId(orders[0]?.id || null);
+        } catch (err) {
+          if (handleUnauthorized(err, navigate)) return;
+          setNotice(
+            `Invoice ${data.invoice_number} issued. The fulfillment order could not be loaded automatically; open Pending Orders to find it.`,
+          );
+        }
+      }
       setNotice(
         `Invoice ${data.invoice_number} issued · ${data.status.replaceAll("_", " ")}.`,
       );
@@ -597,6 +721,7 @@ export default function PosCheckoutPage() {
     setQuoteKey("");
     setRetryUuid("");
     setBalanceRetryUuid("");
+    setFinalizedOrderId(null);
     setInitialTenders([newTender()]);
     setBalanceTenders([newTender()]);
     setFinalizeError("");
@@ -618,8 +743,21 @@ export default function PosCheckoutPage() {
 
   function selectCustomer(row) {
     if (invoice) return;
+    const changed = String(row?.id || "") !== String(customer?.id || "");
     setCustomer(row);
     setCustomerOpen(false);
+    if (changed) {
+      setCart((current) =>
+        Object.fromEntries(
+          Object.entries(current).map(([key, line]) => [
+            key,
+            line.fulfillment === FULFILLMENT_EXTERNAL
+              ? { ...line, prescription: null }
+              : line,
+          ]),
+        ),
+      );
+    }
     setNotice(`Customer selected: ${row.name}.`);
     invalidateQuote();
   }
@@ -712,6 +850,11 @@ export default function PosCheckoutPage() {
   }
 
   const quoteIsFresh = Boolean(quote && quoteKey === currentQuoteKey);
+  const quoteHasIssues = Boolean(
+    quote?.status === "blocked" ||
+      (quote?.lines || []).some((line) => !line.sufficient),
+  );
+  const cartIssues = cartLines.map(externalLineIssue).filter(Boolean);
   const cartCount = cartLines.reduce((total, line) => total + line.quantity, 0);
 
   return (
@@ -967,7 +1110,10 @@ export default function PosCheckoutPage() {
                                         [product.id]: item.variantId,
                                       }))
                                     }
-                                    disabled={item.available < 1}
+                                    disabled={
+                                      item.available < 1 &&
+                                      (!canLinkPrescriptions || !customer?.id)
+                                    }
                                     className={`px-2 py-1 rounded-lg font-label-sm text-label-sm transition-colors ${
                                       active
                                         ? "bg-secondary text-on-secondary shadow-sm"
@@ -996,19 +1142,48 @@ export default function PosCheckoutPage() {
                             confirmed by server quote
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            addItemToCart(product, selectedVariant || null, 1)
-                          }
-                          disabled={!displayItem || displayItem.available < 1}
-                          className="h-9 px-space-md rounded-lg bg-primary hover:bg-on-surface text-on-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
-                        >
-                          <span className="material-symbols-outlined text-[18px]">
-                            add_shopping_cart
-                          </span>
-                          <span>Add</span>
-                        </button>
+                        <div className="flex items-center gap-space-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              addItemToCart(
+                                product,
+                                selectedVariant || null,
+                                1,
+                                FULFILLMENT_EXTERNAL,
+                              )
+                            }
+                            disabled={
+                              !canLinkPrescriptions ||
+                              !displayItem ||
+                              !customer?.id
+                            }
+                            title={
+                              canLinkPrescriptions
+                                ? "Add as externally sourced line"
+                                : "Prescription view permission is required"
+                            }
+                            className="h-9 px-space-sm rounded-lg bg-secondary-fixed text-on-secondary-fixed font-label-md text-label-md flex items-center gap-1 transition-colors"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">
+                              local_shipping
+                            </span>
+                            <span>External</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              addItemToCart(product, selectedVariant || null, 1)
+                            }
+                            disabled={!displayItem || displayItem.available < 1}
+                            className="h-9 px-space-md rounded-lg bg-primary hover:bg-on-surface text-on-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
+                          >
+                            <span className="material-symbols-outlined text-[18px]">
+                              add_shopping_cart
+                            </span>
+                            <span>Add</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1047,57 +1222,180 @@ export default function PosCheckoutPage() {
                 ) : (
                   <div className="flex flex-col gap-space-sm max-h-[340px] overflow-y-auto pr-1">
                     {cartLines.map((line) => {
-                      const key = cartKey(line.productId, line.variantId);
+                      const key = cartKey(
+                        line.productId,
+                        line.variantId,
+                        line.fulfillment,
+                      );
+                      const isExternal =
+                        line.fulfillment === FULFILLMENT_EXTERNAL;
                       return (
                         <div
                           key={key}
-                          className="bg-surface-container-low p-space-sm rounded-lg flex flex-col md:flex-row md:items-center justify-between gap-space-sm"
+                          className="bg-surface-container-low p-space-sm rounded-lg flex flex-col gap-space-sm"
                         >
-                          <div className="flex flex-col">
-                            <span className="font-label-md text-label-md text-on-surface font-semibold">
-                              {line.name}
-                              {line.variantName ? ` · ${line.variantName}` : ""}
-                            </span>
-                            <span className="font-mono text-[11px] text-on-surface-variant">
-                              {line.sku}
-                              {line.barcode ? ` · ${line.barcode}` : ""}
-                            </span>
-                            <span className="font-body-sm text-body-sm text-on-surface-variant">
-                              {line.available} available at {sellingBranchCode}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-space-sm">
-                            <div className="flex items-center rounded-lg bg-surface-container-lowest border border-outline-variant/30 overflow-hidden">
-                              <button
-                                type="button"
-                                aria-label={`Decrease ${line.name} quantity`}
-                                className="w-8 h-8 text-on-surface hover:bg-surface-container-high bg-transparent"
-                                onClick={() => changeQuantity(key, -1)}
-                              >
-                                −
-                              </button>
-                              <span className="w-8 text-center font-label-md text-label-md font-semibold">
-                                {line.quantity}
+                          <div className="flex flex-col md:flex-row md:items-start justify-between gap-space-sm">
+                            <div className="flex flex-col">
+                              <span className="font-label-md text-label-md text-on-surface font-semibold">
+                                {line.name}
+                                {line.variantName ? ` · ${line.variantName}` : ""}
                               </span>
+                              <span className="font-mono text-[11px] text-on-surface-variant">
+                                {line.sku}
+                                {line.barcode ? ` · ${line.barcode}` : ""}
+                              </span>
+                              <span className="font-body-sm text-body-sm text-on-surface-variant">
+                                {isExternal
+                                  ? "Externally sourced — no branch stock is reserved"
+                                  : `${line.available} available at ${sellingBranchCode}`}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-space-sm shrink-0">
+                              <div className="flex items-center rounded-lg bg-surface-container-lowest border border-outline-variant/30 overflow-hidden">
+                                <button
+                                  type="button"
+                                  aria-label={`Decrease ${line.name} quantity`}
+                                  className="w-8 h-8 text-on-surface hover:bg-surface-container-high bg-transparent"
+                                  onClick={() => changeQuantity(key, -1)}
+                                >
+                                  −
+                                </button>
+                                <span className="w-8 text-center font-label-md text-label-md font-semibold">
+                                  {line.quantity}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Increase ${line.name} quantity`}
+                                  className="w-8 h-8 text-on-surface hover:bg-surface-container-high bg-transparent"
+                                  onClick={() => changeQuantity(key, 1)}
+                                  disabled={
+                                    !isExternal && line.quantity >= line.available
+                                  }
+                                >
+                                  +
+                                </button>
+                              </div>
                               <button
                                 type="button"
-                                aria-label={`Increase ${line.name} quantity`}
-                                className="w-8 h-8 text-on-surface hover:bg-surface-container-high bg-transparent"
-                                onClick={() => changeQuantity(key, 1)}
-                                disabled={line.quantity >= line.available}
+                                aria-label={`Remove ${line.name}`}
+                                className="text-on-surface-variant hover:text-error p-0.5 bg-transparent"
+                                onClick={() => removeLine(key)}
                               >
-                                +
+                                <span className="material-symbols-outlined text-[18px]">close</span>
                               </button>
                             </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-space-xs">
                             <button
                               type="button"
-                              aria-label={`Remove ${line.name}`}
-                              className="text-on-surface-variant hover:text-error p-0.5 bg-transparent"
-                              onClick={() => removeLine(key)}
+                              onClick={() =>
+                                setLineFulfillment(key, FULFILLMENT_IN_STOCK)
+                              }
+                              className={`px-space-sm py-1 rounded-full font-label-sm text-label-sm font-semibold ${
+                                !isExternal
+                                  ? "bg-primary text-on-primary"
+                                  : "bg-surface-container text-on-surface-variant"
+                              }`}
                             >
-                              <span className="material-symbols-outlined text-[18px]">close</span>
+                              Store stock
                             </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLineFulfillment(key, FULFILLMENT_EXTERNAL)
+                              }
+                              disabled={!canLinkPrescriptions || !customer?.id}
+                              className={`px-space-sm py-1 rounded-full font-label-sm text-label-sm font-semibold ${
+                                isExternal
+                                  ? "bg-secondary text-on-secondary"
+                                  : "bg-surface-container text-on-surface-variant"
+                              }`}
+                            >
+                              External sourcing
+                            </button>
+                            {isExternal && (
+                              <span className="px-space-xs py-0.5 rounded bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                                Creates a fulfillment order
+                              </span>
+                            )}
                           </div>
+
+                          {isExternal && (
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-space-xs">
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Saved external prescription
+                                <select
+                                  aria-label={`Prescription for ${line.name}`}
+                                  value={line.prescription || ""}
+                                  onChange={(event) =>
+                                    updateLine(
+                                      key,
+                                      "prescription",
+                                      event.target.value
+                                        ? Number(event.target.value)
+                                        : null,
+                                    )
+                                  }
+                                  className="mt-1 h-9 w-full px-space-sm rounded-lg bg-surface-container-lowest text-on-surface font-body-sm text-body-sm"
+                                >
+                                  <option value="">Select saved Rx…</option>
+                                  {prescriptions.map((rx) => (
+                                    <option key={rx.id} value={rx.id}>
+                                      {rx.reference} · {formatOrderDate(rx.prescription_date)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Lab / supplier
+                                <input
+                                  aria-label={`Lab or supplier for ${line.name}`}
+                                  value={line.lab_or_supplier || ""}
+                                  onChange={(event) =>
+                                    updateLine(
+                                      key,
+                                      "lab_or_supplier",
+                                      event.target.value,
+                                    )
+                                  }
+                                  maxLength={120}
+                                  placeholder="Assign at dispatch"
+                                  className="mt-1 h-9 w-full px-space-sm rounded-lg bg-surface-container-lowest text-on-surface font-body-sm text-body-sm"
+                                />
+                              </label>
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Expected date
+                                <input
+                                  aria-label={`Expected date for ${line.name}`}
+                                  type="date"
+                                  value={line.expected_date || ""}
+                                  onChange={(event) =>
+                                    updateLine(
+                                      key,
+                                      "expected_date",
+                                      event.target.value,
+                                    )
+                                  }
+                                  className="mt-1 h-9 w-full px-space-sm rounded-lg bg-surface-container-lowest text-on-surface font-body-sm text-body-sm"
+                                />
+                              </label>
+                            </div>
+                          )}
+                          {isExternal && prescriptionError && (
+                            <span className="font-body-sm text-body-sm text-error">
+                              {prescriptionError}
+                            </span>
+                          )}
+                          {isExternal &&
+                            canLinkPrescriptions &&
+                            prescriptions.length === 0 && (
+                              <span className="font-body-sm text-body-sm text-on-surface-variant">
+                                {prescriptionsLoading
+                                  ? "Loading eligible prescriptions…"
+                                  : "No saved external prescriptions were found for this customer and branch."}
+                              </span>
+                            )}
                         </div>
                       );
                     })}
@@ -1234,7 +1532,7 @@ export default function PosCheckoutPage() {
                     <div className="flex flex-col gap-1">
                       {(quote.lines || []).map((line) => (
                         <div
-                          key={`${line.product}-${line.variant || "product"}`}
+                          key={`${line.product}-${line.variant || "product"}-${line.fulfillment}`}
                           className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-0.5"
                         >
                           <div className="flex items-start justify-between gap-space-sm">
@@ -1251,6 +1549,32 @@ export default function PosCheckoutPage() {
                             {line.price_source} · {line.available_quantity} available at{" "}
                             {quote.branch?.code}
                           </span>
+                          {line.needs_sourcing ? (
+                            <div className="flex flex-wrap items-center gap-space-xs">
+                              <span className="px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-semibold">
+                                External sourcing · fulfillment order
+                              </span>
+                              {line.prescription_reference && (
+                                <span className="font-mono text-[11px] text-on-surface-variant">
+                                  Rx {line.prescription_reference}
+                                </span>
+                              )}
+                              {line.lab_or_supplier && (
+                                <span className="font-body-sm text-body-sm text-on-surface-variant">
+                                  Lab · {line.lab_or_supplier}
+                                </span>
+                              )}
+                              {line.expected_date && (
+                                <span className="font-body-sm text-body-sm text-on-surface-variant">
+                                  Expected {formatOrderDate(line.expected_date)}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="font-body-sm text-body-sm text-on-surface-variant">
+                              Store stock · deducted on finalization
+                            </span>
+                          )}
                           {line.issues?.length > 0 && (
                             <span className="font-body-sm text-body-sm text-error">
                               {line.issues.join(" ")}
@@ -1493,7 +1817,8 @@ export default function PosCheckoutPage() {
                         finalizing ||
                         !quoteIsFresh ||
                         !quote.finalization_enabled ||
-                        quote.status === "blocked" ||
+                        quoteHasIssues ||
+                        cartIssues.length > 0 ||
                         !customer?.id ||
                         !salesExecutiveId ||
                         initialTenderTotal <= 0 ||
@@ -1526,6 +1851,15 @@ export default function PosCheckoutPage() {
                       <div className="font-headline-md text-headline-md font-bold">
                         {invoice.invoice_number}
                       </div>
+                      {finalizedOrderId && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/orders/${finalizedOrderId}`)}
+                          className="mt-space-xs h-8 px-space-sm rounded-lg bg-secondary text-on-secondary font-label-sm text-label-sm font-semibold"
+                        >
+                          Open fulfillment order #{finalizedOrderId}
+                        </button>
+                      )}
                     </div>
                     <div className="flex flex-wrap justify-between gap-space-sm font-body-sm text-body-sm text-on-surface-variant">
                       <span>Customer: <strong className="text-on-surface">{invoice.customer?.name}</strong></span>

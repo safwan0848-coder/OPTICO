@@ -1,4 +1,5 @@
 """Milestone 1 acceptance checks for JWT login and branch-wise stock visibility."""
+from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 import json
@@ -18,6 +19,17 @@ from rest_framework.test import APITestCase
 from .models import (
     Branch,
     BranchStock,
+    FULFILLMENT_EXTERNAL,
+    ORDER_AWAITING_SOURCING,
+    ORDER_DELIVERED,
+    ORDER_FITTING,
+    ORDER_READY,
+    ORDER_RECEIVED,
+    ORDER_SENT_TO_LAB,
+    Order,
+    OrderLine,
+    OrderStatusEvent,
+    PendingSourcing,
     PosInvoice,
     PosInvoiceLine,
     PosPaymentBatch,
@@ -2829,3 +2841,484 @@ class PosPaymentApiTests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(PosInvoice.objects.count(), 0)
+
+
+class OrderFulfillmentApiTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="LFA", name="Lab Fulfillment A")
+        cls.branch_b = Branch.objects.create(code="LFB", name="Lab Fulfillment B")
+        cls.operator = User.objects.create_user(
+            "lab.operator@optico.local",
+            "LabFulfill@12345",
+            full_name="Lab Operator",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager = User.objects.create_user(
+            "lab.manager@optico.local",
+            "LabFulfill@12345",
+            full_name="Lab Manager",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.no_rx_staff = User.objects.create_user(
+            "lab.norx@optico.local",
+            "LabFulfill@12345",
+            full_name="No Prescription Access",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.other_staff = User.objects.create_user(
+            "lab.other@optico.local",
+            "LabFulfill@12345",
+            full_name="Other Branch Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch_b,
+        )
+        cls.admin = User.objects.create_superuser(
+            "lab.admin@optico.local",
+            "LabFulfill@12345",
+            full_name="Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+        permissions = Permission.objects.filter(
+            content_type__app_label="core",
+            codename__in=["view_prescription", "add_prescription"],
+        )
+        for user in (cls.operator, cls.manager, cls.admin):
+            user.user_permissions.add(*permissions)
+
+        cls.customer = Customer.objects.create(
+            name="Lab Fulfillment Customer",
+            phone="9111000001",
+            originating_branch=cls.branch_a,
+            created_by=cls.operator,
+            updated_by=cls.operator,
+        )
+        cls.other_customer = Customer.objects.create(
+            name="Other Lab Customer",
+            phone="9111000002",
+            originating_branch=cls.branch_a,
+            created_by=cls.operator,
+            updated_by=cls.operator,
+        )
+        cls.frame = Product.objects.create(
+            sku="LAB-FRAME-001",
+            barcode="LABFRAME001",
+            name="Mixed Order Frame",
+            sell_price=Decimal("5000.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        cls.lens = Product.objects.create(
+            sku="LAB-LENS-001",
+            barcode="LABLENS001",
+            name="Mixed Order Lens",
+            sell_price=Decimal("3000.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        cls.variant = ProductVariant.objects.create(
+            product=cls.lens,
+            name="Sphere -1.25",
+            sku="LAB-LENS-V001",
+            barcode="LABLENV001",
+            attributes={"power": "-1.25"},
+        )
+        cls.frame_stock = BranchStock.objects.create(
+            branch=cls.branch_a, product=cls.frame, quantity_on_hand=5
+        )
+        cls.prescription = Prescription.objects.create(
+            customer=cls.customer,
+            branch=cls.branch_a,
+            prescription_date=date.today(),
+            source=Prescription.SOURCE_EXTERNAL,
+            notes="Original lab prescription",
+            od_sph=Decimal("-1.25"),
+            os_sph=Decimal("-1.00"),
+            pd=Decimal("63.0"),
+            created_by=cls.operator,
+        )
+        cls.other_branch_prescription = Prescription.objects.create(
+            customer=cls.customer,
+            branch=cls.branch_b,
+            prescription_date=date.today(),
+            source=Prescription.SOURCE_EXTERNAL,
+            notes="Other branch prescription",
+            od_sph=Decimal("-2.00"),
+            created_by=cls.other_staff,
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.operator)
+
+    def expected_date(self):
+        return (date.today() + timedelta(days=7)).isoformat()
+
+    def sale_payload(self, **overrides):
+        payload = {
+            "customer": self.customer.pk,
+            "sales_executive": self.manager.pk,
+            "lines": [
+                {"product": self.frame.pk, "quantity": 1},
+                {
+                    "product": self.lens.pk,
+                    "variant": self.variant.pk,
+                    "quantity": 1,
+                    "fulfillment": FULFILLMENT_EXTERNAL,
+                    "prescription": self.prescription.pk,
+                    "lab_or_supplier": "Essilor Optical Lab",
+                    "expected_date": self.expected_date(),
+                },
+            ],
+            "payments": [{"method": "cash", "amount": "8000.00"}],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def finalize_mixed_sale(self, **overrides):
+        return self.client.post(
+            "/api/pos/finalize/", self.sale_payload(**overrides), format="json"
+        )
+
+    def advance_to_ready(self, order_id):
+        for target in (
+            ORDER_SENT_TO_LAB,
+            ORDER_RECEIVED,
+            ORDER_FITTING,
+            ORDER_READY,
+        ):
+            url = (
+                f"/api/orders/{order_id}/receive/"
+                if target == ORDER_RECEIVED
+                else f"/api/orders/{order_id}/status/"
+            )
+            data = {"status": target, "retry_uuid": str(uuid.uuid4())}
+            if target == ORDER_SENT_TO_LAB:
+                data["lab_or_supplier"] = "Essilor Optical Lab"
+                data["expected_date"] = self.expected_date()
+            if target == ORDER_RECEIVED:
+                self.client.force_authenticate(user=self.manager)
+            response = self.client.post(url, data, format="json")
+            self.assertEqual(
+                response.status_code, status.HTTP_201_CREATED, response.data
+            )
+            if target == ORDER_RECEIVED:
+                self.client.force_authenticate(user=self.operator)
+        return response
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_mixed_finalization_deducts_frame_once_and_creates_one_sourcing(self):
+        response = self.finalize_mixed_sale()
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(PosInvoice.objects.count(), 1)
+        self.assertEqual(PosInvoiceLine.objects.count(), 2)
+        self.assertEqual(PosPayment.objects.count(), 1)
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(OrderLine.objects.count(), 2)
+        self.assertEqual(PendingSourcing.objects.count(), 1)
+
+        self.frame_stock.refresh_from_db()
+        self.assertEqual(self.frame_stock.quantity_on_hand, 4)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="sale_deduction").count(), 1
+        )
+        self.assertFalse(
+            BranchStock.objects.filter(
+                branch=self.branch_a, product=self.lens, variant=self.variant
+            ).exists()
+        )
+
+        sourcing = PendingSourcing.objects.get()
+        self.assertEqual(sourcing.lab_or_supplier, "Essilor Optical Lab")
+        self.assertEqual(sourcing.status, ORDER_AWAITING_SOURCING)
+        self.assertEqual(sourcing.expected_date.isoformat(), self.expected_date())
+        lens_line = OrderLine.objects.get(fulfillment=FULFILLMENT_EXTERNAL)
+        self.assertEqual(lens_line.prescription_id, self.prescription.pk)
+        self.assertEqual(lens_line.prescription_snapshot["od_sph"], "-1.25")
+        self.assertEqual(
+            lens_line.prescription_snapshot["reference"], self.prescription.reference
+        )
+        self.assertTrue(
+            OrderLine.objects.filter(
+                fulfillment="in_stock", stock_deducted=True
+            ).exists()
+        )
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_retry_and_changed_payload_are_replay_safe_or_conflict(self):
+        payload = self.sale_payload()
+        first = self.client.post("/api/pos/finalize/", payload, format="json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        retry = self.client.post("/api/pos/finalize/", payload, format="json")
+        self.assertEqual(retry.status_code, status.HTTP_200_OK, retry.data)
+        self.assertTrue(retry.data["replayed"])
+        self.assertEqual(retry.data["id"], first.data["id"])
+
+        changed = dict(payload)
+        changed["lines"] = list(payload["lines"])
+        changed["lines"][0] = {**payload["lines"][0], "quantity": 2}
+        conflict = self.client.post("/api/pos/finalize/", changed, format="json")
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT)
+
+        self.assertEqual(PosInvoice.objects.count(), 1)
+        self.assertEqual(PosPayment.objects.count(), 1)
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(PendingSourcing.objects.count(), 1)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        self.frame_stock.refresh_from_db()
+        self.assertEqual(self.frame_stock.quantity_on_hand, 4)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_quote_flags_external_lens_as_needing_sourcing_without_stock(self):
+        response = self.client.post(
+            "/api/pos/quote/",
+            self.sale_payload(payments=None, retry_uuid=None),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["status"], "ready_for_review")
+        self.assertEqual(response.data["blocking_issues"], [])
+        self.assertTrue(response.data["lines"][0]["sufficient"])
+        lens_line = response.data["lines"][1]
+        self.assertTrue(lens_line["needs_sourcing"])
+        self.assertTrue(lens_line["sufficient"])
+        self.assertEqual(lens_line["available_quantity"], 0)
+        self.assertEqual(lens_line["fulfillment"], FULFILLMENT_EXTERNAL)
+        self.assertEqual(lens_line["prescription_reference"], self.prescription.reference)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_prescription_access_customer_match_and_version_immutability(self):
+        wrong_customer = self.finalize_mixed_sale(customer=self.other_customer.pk)
+        self.assertEqual(wrong_customer.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.force_authenticate(user=self.no_rx_staff)
+        no_access = self.finalize_mixed_sale(sales_executive=self.manager.pk)
+        self.assertEqual(no_access.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.operator)
+        wrong_branch_payload = self.sale_payload()
+        wrong_branch_payload["lines"][1]["prescription"] = (
+            self.other_branch_prescription.pk
+        )
+        wrong_branch = self.client.post(
+            "/api/pos/finalize/", wrong_branch_payload, format="json"
+        )
+        self.assertEqual(wrong_branch.status_code, status.HTTP_403_FORBIDDEN)
+
+        finalized = self.finalize_mixed_sale()
+        self.assertEqual(finalized.status_code, status.HTTP_201_CREATED, finalized.data)
+        correction = self.client.post(
+            "/api/prescriptions/",
+            {
+                "customer": self.customer.pk,
+                "branch": "LFA",
+                "prescription_date": date.today().isoformat(),
+                "source": "external",
+                "notes": "Corrected lab prescription",
+                "od_sph": "-2.00",
+                "os_sph": "-1.75",
+                "supersedes": self.prescription.pk,
+            },
+            format="json",
+        )
+        self.assertEqual(correction.status_code, status.HTTP_201_CREATED, correction.data)
+        self.prescription.refresh_from_db()
+        self.assertEqual(self.prescription.od_sph, Decimal("-1.25"))
+        self.assertEqual(self.prescription.notes, "Original lab prescription")
+        lens_line = OrderLine.objects.get(fulfillment=FULFILLMENT_EXTERNAL)
+        self.assertEqual(lens_line.prescription_id, self.prescription.pk)
+        self.assertEqual(lens_line.prescription_snapshot["od_sph"], "-1.25")
+        self.assertEqual(
+            lens_line.prescription_snapshot["reference"], self.prescription.reference
+        )
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_order_list_detail_and_cross_branch_access_are_scoped(self):
+        finalized = self.finalize_mixed_sale()
+        self.assertEqual(finalized.status_code, status.HTTP_201_CREATED, finalized.data)
+        order_id = Order.objects.get().pk
+
+        listed = self.client.get("/api/orders/")
+        self.assertEqual(listed.status_code, status.HTTP_200_OK, listed.data)
+        self.assertEqual([row["id"] for row in listed.data], [order_id])
+        self.assertEqual(listed.data[0]["status"], ORDER_AWAITING_SOURCING)
+
+        detail = self.client.get(f"/api/orders/{order_id}/")
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        self.assertEqual(detail.data["invoice_number"], finalized.data["invoice_number"])
+        self.assertEqual(
+            detail.data["lines"][1]["prescription_reference"], self.prescription.reference
+        )
+        self.assertEqual(
+            detail.data["lines"][1]["sourcing"]["lab_or_supplier"],
+            "Essilor Optical Lab",
+        )
+
+        self.client.force_authenticate(user=self.other_staff)
+        hidden_detail = self.client.get(f"/api/orders/{order_id}/")
+        self.assertEqual(hidden_detail.status_code, status.HTTP_404_NOT_FOUND)
+        hidden_list = self.client.get("/api/orders/", {"branch": "LFA"})
+        self.assertEqual(hidden_list.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin)
+        admin_list = self.client.get("/api/orders/")
+        self.assertEqual(admin_list.status_code, status.HTTP_200_OK, admin_list.data)
+        self.assertEqual([row["id"] for row in admin_list.data], [order_id])
+        admin_write = self.client.post(
+            f"/api/orders/{order_id}/status/",
+            {"status": ORDER_SENT_TO_LAB, "retry_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+        self.assertEqual(admin_write.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_status_workflow_posts_sourced_stock_once_and_replays_safely(self):
+        finalized = self.finalize_mixed_sale()
+        self.assertEqual(finalized.status_code, status.HTTP_201_CREATED, finalized.data)
+        order = Order.objects.get()
+
+        staff_receive = self.client.post(
+            f"/api/orders/{order.pk}/receive/",
+            {
+                "status": ORDER_RECEIVED,
+                "retry_uuid": str(uuid.uuid4()),
+                "lab_or_supplier": "Essilor Optical Lab",
+            },
+            format="json",
+        )
+        self.assertEqual(staff_receive.status_code, status.HTTP_403_FORBIDDEN)
+
+        sent = self.client.post(
+            f"/api/orders/{order.pk}/status/",
+            {
+                "status": ORDER_SENT_TO_LAB,
+                "lab_or_supplier": "Essilor Optical Lab",
+                "expected_date": self.expected_date(),
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(sent.status_code, status.HTTP_201_CREATED, sent.data)
+        self.assertEqual(sent.data["status"], ORDER_SENT_TO_LAB)
+        self.assertIsNotNone(sent.data["sent_to_lab_at"])
+
+        receive_key = str(uuid.uuid4())
+        self.client.force_authenticate(user=self.manager)
+        received = self.client.post(
+            f"/api/orders/{order.pk}/receive/",
+            {"retry_uuid": receive_key, "reference": "LAB-RECEIPT-1"},
+            format="json",
+        )
+        self.assertEqual(received.status_code, status.HTTP_201_CREATED, received.data)
+        self.assertEqual(received.data["status"], ORDER_RECEIVED)
+        self.assertIsNotNone(received.data["received_at"])
+
+        sourcing = PendingSourcing.objects.get()
+        self.assertIsNotNone(sourcing.stock_movement)
+        self.assertEqual(sourcing.received_quantity, 1)
+        self.assertEqual(sourcing.stock_movement.entry_type, "sale_deduction")
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="sale_deduction").count(), 2
+        )
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="stock_received").count(), 1
+        )
+        lens_stock = BranchStock.objects.get(
+            branch=self.branch_a, product=self.lens, variant=self.variant
+        )
+        self.assertEqual(lens_stock.quantity_on_hand, 0)
+
+        replay = self.client.post(
+            f"/api/orders/{order.pk}/receive/",
+            {"retry_uuid": receive_key, "reference": "LAB-RECEIPT-1"},
+            format="json",
+        )
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(StockMovement.objects.count(), 3)
+        self.assertEqual(OrderStatusEvent.objects.filter(action="receive").count(), 1)
+
+        skipped = self.client.post(
+            f"/api/orders/{order.pk}/status/",
+            {"status": ORDER_READY, "retry_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+        self.assertEqual(skipped.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.force_authenticate(user=self.operator)
+        for target in (ORDER_FITTING, ORDER_READY):
+            update = self.client.post(
+                f"/api/orders/{order.pk}/status/",
+                {"status": target, "retry_uuid": str(uuid.uuid4())},
+                format="json",
+            )
+            self.assertEqual(
+                update.status_code, status.HTTP_201_CREATED, update.data
+            )
+        order.refresh_from_db()
+        self.assertEqual(order.status, ORDER_READY)
+        self.assertIsNotNone(order.fitting_at)
+        self.assertIsNotNone(order.ready_at)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_delivery_collects_balance_and_is_replay_safe(self):
+        payload = self.sale_payload(
+            payments=[{"method": "cash", "amount": "3000.00"}]
+        )
+        finalized = self.client.post("/api/pos/finalize/", payload, format="json")
+        self.assertEqual(finalized.status_code, status.HTTP_201_CREATED, finalized.data)
+        self.assertEqual(finalized.data["balance"], "5000.00")
+        order = Order.objects.get()
+        self.advance_to_ready(order.pk)
+
+        missing_payment = self.client.post(
+            f"/api/orders/{order.pk}/deliver/",
+            {"retry_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+        self.assertEqual(missing_payment.status_code, status.HTTP_400_BAD_REQUEST)
+
+        delivery_key = str(uuid.uuid4())
+        delivery = self.client.post(
+            f"/api/orders/{order.pk}/deliver/",
+            {
+                "retry_uuid": delivery_key,
+                "payments": [
+                    {"method": "gpay", "amount": "5000.00", "reference": "LAB-BAL-1"}
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(delivery.status_code, status.HTTP_201_CREATED, delivery.data)
+        self.assertEqual(delivery.data["status"], ORDER_DELIVERED)
+        self.assertEqual(delivery.data["invoice"]["paid"], "8000.00")
+        self.assertEqual(delivery.data["invoice"]["balance"], "0.00")
+        self.assertEqual(
+            PosPaymentBatch.objects.filter(kind="balance").count(), 1
+        )
+        self.assertEqual(PosPayment.objects.count(), 2)
+
+        replay = self.client.post(
+            f"/api/orders/{order.pk}/deliver/",
+            {
+                "retry_uuid": delivery_key,
+                "payments": [
+                    {"method": "gpay", "amount": "5000.00", "reference": "LAB-BAL-1"}
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(PosPaymentBatch.objects.count(), 2)
+        self.assertEqual(PosPayment.objects.count(), 2)
+        self.assertEqual(
+            OrderStatusEvent.objects.filter(action="deliver").count(), 1
+        )
+
+        self.client.force_authenticate(user=self.other_staff)
+        hidden = self.client.get(f"/api/orders/{order.pk}/")
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
