@@ -18,9 +18,14 @@ ROLE_CHOICES = [
 
 ENTRY_OPENING = "opening_stock"
 ENTRY_RECEIVED = "stock_received"
+ENTRY_SALE = "sale_deduction"
 ENTRY_TYPE_CHOICES = [
     (ENTRY_OPENING, "Opening Stock"),
     (ENTRY_RECEIVED, "Stock Received"),
+    (ENTRY_SALE, "POS Sale Deduction"),
+]
+STOCK_ENTRY_TYPE_CHOICES = [
+    choice for choice in ENTRY_TYPE_CHOICES if choice[0] != ENTRY_SALE
 ]
 
 
@@ -47,6 +52,7 @@ def catalog_image_path(instance, filename):
 class Branch(models.Model):
     code = models.CharField(max_length=16, unique=True)
     name = models.CharField(max_length=120)
+    invoice_prefix = models.CharField(max_length=8, unique=True, blank=True, default="")
     address = models.TextField(blank=True)
     phone = models.CharField(max_length=32, blank=True)
     is_active = models.BooleanField(default=True)
@@ -61,6 +67,25 @@ class Branch(models.Model):
 
     def save(self, *args, **kwargs):
         self.code = self.code.strip().upper()
+        if not self.invoice_prefix:
+            suggested = next(
+                (
+                    character.upper()
+                    for character in self.name.strip()
+                    if character.isalnum()
+                ),
+                self.code[:1],
+            )
+            candidate = suggested
+            suffix = 2
+            while Branch.objects.exclude(pk=self.pk).filter(
+                invoice_prefix=candidate
+            ).exists():
+                candidate = f"{suggested}{suffix}"
+                suffix += 1
+            self.invoice_prefix = candidate
+        else:
+            self.invoice_prefix = self.invoice_prefix.strip().upper()
         super().save(*args, **kwargs)
 
 
@@ -272,6 +297,7 @@ class StockMovement(models.Model):
     )
     entry_type = models.CharField(max_length=32, choices=ENTRY_TYPE_CHOICES)
     quantity_added = models.PositiveIntegerField()
+    quantity_removed = models.PositiveIntegerField(default=0)
     balance_after = models.PositiveIntegerField()
     reference = models.CharField(max_length=120, blank=True, default="")
     note = models.TextField(blank=True, default="")
@@ -290,7 +316,12 @@ class StockMovement(models.Model):
 
     def __str__(self):
         item = self.variant.sku if self.variant_id else self.product.sku
-        return f"{self.branch.code}:{item} +{self.quantity_added} ({self.entry_type})"
+        delta = (
+            f"-{self.quantity_removed}"
+            if self.quantity_removed
+            else f"+{self.quantity_added}"
+        )
+        return f"{self.branch.code}:{item} {delta} ({self.entry_type})"
 
     @property
     def item_label(self):
@@ -341,6 +372,151 @@ class Customer(models.Model):
         self.email = self.email.strip().lower()
         self.address = self.address.strip()
         super().save(*args, **kwargs)
+
+
+class BranchInvoiceSequence(models.Model):
+    """Transactional branch/reset-period invoice sequence."""
+
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="invoice_sequences"
+    )
+    year = models.PositiveSmallIntegerField()
+    last_sequence = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["branch", "year"], name="uniq_branch_invoice_sequence_year"
+            )
+        ]
+
+
+class PosInvoice(models.Model):
+    """Finalized, immutable sale header with the applied rule snapshot."""
+
+    STATUS_PARTIALLY_PAID = "partially_paid"
+    STATUS_PAID = "paid"
+    STATUS_CHOICES = [
+        (STATUS_PARTIALLY_PAID, "Partially Paid"),
+        (STATUS_PAID, "Paid"),
+    ]
+
+    invoice_number = models.CharField(max_length=80, unique=True)
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="pos_invoices"
+    )
+    customer = models.ForeignKey(
+        Customer, on_delete=models.PROTECT, related_name="pos_invoices"
+    )
+    sales_executive = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="pos_sales_executed"
+    )
+    operator = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="pos_sales_operated"
+    )
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES)
+    taxable_subtotal = models.DecimalField(max_digits=14, decimal_places=2)
+    gst_amount = models.DecimalField(max_digits=14, decimal_places=2)
+    round_off = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    total = models.DecimalField(max_digits=14, decimal_places=2)
+    paid = models.DecimalField(max_digits=14, decimal_places=2)
+    rules_snapshot = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [models.Index(fields=["branch", "-created_at"])]
+
+
+class PosInvoiceLine(models.Model):
+    """Price/tax snapshots copied onto an issued invoice line."""
+
+    invoice = models.ForeignKey(
+        PosInvoice, on_delete=models.PROTECT, related_name="lines"
+    )
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    variant = models.ForeignKey(
+        ProductVariant, null=True, blank=True, on_delete=models.PROTECT
+    )
+    line_number = models.PositiveSmallIntegerField()
+    product_name = models.CharField(max_length=200)
+    variant_name = models.CharField(max_length=120, blank=True, default="")
+    sku = models.CharField(max_length=64)
+    barcode = models.CharField(max_length=64, blank=True, default="")
+    quantity = models.PositiveIntegerField()
+    unit_price = models.DecimalField(max_digits=12, decimal_places=2)
+    gst_rate = models.DecimalField(max_digits=5, decimal_places=2)
+    taxable_value = models.DecimalField(max_digits=14, decimal_places=2)
+    gst_amount = models.DecimalField(max_digits=14, decimal_places=2)
+    line_total = models.DecimalField(max_digits=14, decimal_places=2)
+    price_source = models.CharField(max_length=16)
+
+    class Meta:
+        ordering = ["line_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["invoice", "line_number"], name="uniq_invoice_line_number"
+            )
+        ]
+
+
+class PosPayment(models.Model):
+    """One tender line in an atomic payment collection."""
+
+    METHOD_CASH = "cash"
+    METHOD_CARD = "card"
+    METHOD_UPI = "upi"
+    METHOD_GPAY = "gpay"
+    METHOD_CHOICES = [
+        (METHOD_CASH, "Cash"),
+        (METHOD_CARD, "Card"),
+        (METHOD_UPI, "UPI"),
+        (METHOD_GPAY, "GPay"),
+    ]
+
+    batch = models.ForeignKey(
+        "PosPaymentBatch", on_delete=models.PROTECT, related_name="payments"
+    )
+    invoice = models.ForeignKey(
+        PosInvoice, on_delete=models.PROTECT, related_name="payments"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="pos_payments"
+    )
+    method = models.CharField(max_length=16, choices=METHOD_CHOICES)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    collected_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="pos_payments_collected"
+    )
+    collected_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+
+
+class PosPaymentBatch(models.Model):
+    """Idempotency boundary for a multi-tender payment collection."""
+
+    KIND_SALE = "sale"
+    KIND_BALANCE = "balance"
+    KIND_CHOICES = [
+        (KIND_SALE, "Sale settlement"),
+        (KIND_BALANCE, "Balance collection"),
+    ]
+
+    invoice = models.ForeignKey(
+        PosInvoice, on_delete=models.PROTECT, related_name="payment_batches"
+    )
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
 
 
 class Prescription(models.Model):

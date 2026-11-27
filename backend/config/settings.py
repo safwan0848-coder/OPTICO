@@ -1,4 +1,5 @@
 """Django settings for the OPTICO backend (Milestone 1)."""
+import json
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -120,3 +121,10 @@ CORS_ALLOWED_ORIGINS = [
     for origin in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173").split(",")
     if origin.strip()
 ]
+
+# Business-sensitive POS rules remain unset until the client approves them.
+# QA can opt in with an explicit OPTICO_POS_RULES JSON override.
+try:
+    OPTICO_POS_RULES = json.loads(os.getenv("OPTICO_POS_RULES", "{}"))
+except json.JSONDecodeError as exc:
+    raise RuntimeError("OPTICO_POS_RULES must be valid JSON.") from exc

@@ -29,6 +29,22 @@ urlpatterns = [
         name="prescription-detail",
     ),
     path("pos/quote/", views.PosQuoteView.as_view(), name="pos-quote"),
+    path(
+        "pos/sales-executives/",
+        views.PosSalesExecutiveListView.as_view(),
+        name="pos-sales-executives",
+    ),
+    path("pos/finalize/", views.PosFinalizeView.as_view(), name="pos-finalize"),
+    path(
+        "pos/invoices/<int:pk>/",
+        views.PosInvoiceDetailView.as_view(),
+        name="pos-invoice-detail",
+    ),
+    path(
+        "pos/invoices/<int:pk>/payments/",
+        views.PosInvoicePaymentView.as_view(),
+        name="pos-invoice-payment",
+    ),
     path("stock/", views.StockListView.as_view(), name="stock-list"),
     path("stock/items/", views.StockItemLookupView.as_view(), name="stock-item-lookup"),
     path("stock/balance/", views.StockBalanceView.as_view(), name="stock-balance"),

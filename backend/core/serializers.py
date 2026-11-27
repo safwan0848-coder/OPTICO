@@ -24,6 +24,8 @@ from .models import (
     ENTRY_OPENING,
     ENTRY_RECEIVED,
     ENTRY_TYPE_CHOICES,
+    STOCK_ENTRY_TYPE_CHOICES,
+    PosPayment,
     Prescription,
     Product,
     ProductImage,
@@ -33,6 +35,13 @@ from .models import (
     normalize_phone_number,
 )
 from .permissions import has_explicit_prescription_permission
+from .pos_rules import (
+    calculate_line,
+    calculate_totals,
+    finalization_ready,
+    missing_pos_rules,
+    pos_rules,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +242,16 @@ def delete_product_image_if_unreferenced(name, except_product_id=None):
 class BranchSerializer(serializers.ModelSerializer):
     class Meta:
         model = Branch
-        fields = ["id", "code", "name", "address", "phone", "is_active"]
+        fields = [
+            "id",
+            "code",
+            "name",
+            "invoice_prefix",
+            "address",
+            "phone",
+            "is_active",
+        ]
+        read_only_fields = ["invoice_prefix"]
 
 
 class ProductSerializer(serializers.ModelSerializer):
@@ -1219,6 +1237,7 @@ class StockMovementSerializer(serializers.ModelSerializer):
             "entry_type",
             "entry_type_label",
             "quantity_added",
+            "quantity_removed",
             "balance_after",
             "actor",
             "actor_name",
@@ -1240,7 +1259,7 @@ class StockEntrySerializer(serializers.Serializer):
     variant = serializers.PrimaryKeyRelatedField(
         queryset=ProductVariant.objects.all(), required=False, allow_null=True
     )
-    entry_type = serializers.ChoiceField(choices=ENTRY_TYPE_CHOICES)
+    entry_type = serializers.ChoiceField(choices=STOCK_ENTRY_TYPE_CHOICES)
     quantity = PositiveWholeNumberField(min_value=1)
     reference = serializers.CharField(
         max_length=120, required=False, allow_blank=True, default=""
@@ -1385,12 +1404,7 @@ class PosQuoteLineSerializer(serializers.Serializer):
 
 
 class PosQuoteSerializer(serializers.Serializer):
-    """Read-only checkout quote: confirmed prices, availability and open rules.
-
-    It deliberately does not calculate tax-inclusive totals, discounts, payments
-    or stock movements. The MVP has not fixed the GST price basis or rounding
-    rule, so the final payable amount stays pending.
-    """
+    """Read-only quote using the same configured GST and rounding rules as sales."""
 
     branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
     customer = serializers.PrimaryKeyRelatedField(
@@ -1503,17 +1517,21 @@ class PosQuoteSerializer(serializers.Serializer):
         subtotal = sum(
             (Decimal(line["line_subtotal"]) for line in quote_lines), Decimal("0.00")
         ).quantize(Decimal("0.01"))
+        rules = pos_rules()
+        calculated_lines = []
+        if rules.get("gst_price_basis") in {"inclusive", "exclusive"}:
+            for line in quote_lines:
+                calculated = calculate_line(
+                    line["unit_price"], line["gst_rate"], line["quantity"], rules
+                )
+                if calculated is None:
+                    calculated_lines = []
+                    break
+                line.update({key: str(value) for key, value in calculated.items()})
+                calculated_lines.append(calculated)
+        totals = calculate_totals(calculated_lines, rules) if calculated_lines else None
         customer = attrs.get("customer")
-        unresolved_rules = [
-            {
-                "code": "gst_price_basis",
-                "message": "Confirm whether GST is inclusive or exclusive of the unit price.",
-            },
-            {
-                "code": "rounding_rule",
-                "message": "Confirm the invoice-level rounding rule before a payable total can be finalized.",
-            },
-        ]
+        unresolved_rules = missing_pos_rules(rules)
 
         attrs["quote"] = {
             "type": "read_only_checkout_quote",
@@ -1526,18 +1544,130 @@ class PosQuoteSerializer(serializers.Serializer):
             "lines": quote_lines,
             "subtotal": str(subtotal),
             "discount": None,
-            "gst_amount": None,
-            "round_off": None,
-            "final_payable": None,
-            "final_payable_status": "pending_business_rules",
+            "gst_price_basis": rules.get("gst_price_basis"),
+            "taxable_subtotal": (
+                str(totals["taxable_subtotal"]) if totals is not None else None
+            ),
+            "gst_amount": str(totals["gst_amount"]) if totals is not None else None,
+            "round_off": str(totals["round_off"]) if totals is not None else None,
+            "final_payable": str(totals["total"]) if totals is not None else None,
+            "final_payable_status": (
+                "ready_for_finalization"
+                if totals is not None and finalization_ready(rules)
+                else "pending_business_rules"
+            ),
+            "finalization_enabled": finalization_ready(rules),
+            "payment_methods": rules.get("payment_methods") or [],
+            "payment_reference_required": rules.get(
+                "payment_reference_required"
+            )
+            or [],
             "blocking_issues": blocking_issues,
             "unresolved_rules": unresolved_rules,
             "notes": [
                 "Prices are the current shared catalog prices; no client totals were accepted.",
-                "No invoice, payment or stock movement was created.",
+                "No invoice, payment or stock movement is created by a quote.",
                 "Legacy product-level stock is never assigned to a variant.",
             ],
         }
+        return attrs
+
+
+class PosSaleLineSerializer(serializers.Serializer):
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    quantity = PositiveWholeNumberField(min_value=1)
+
+
+class PosPaymentTenderSerializer(serializers.Serializer):
+    method = serializers.ChoiceField(choices=PosPayment.METHOD_CHOICES)
+    amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=Decimal("0.01")
+    )
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+
+
+class PosFinalizeSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    customer = serializers.PrimaryKeyRelatedField(queryset=Customer.objects.all())
+    sales_executive = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.filter(is_active=True)
+    )
+    lines = PosSaleLineSerializer(many=True)
+    payments = PosPaymentTenderSerializer(many=True, required=False)
+    # Legacy single-tender request remains accepted as one full payment.
+    payment_method = serializers.ChoiceField(
+        choices=PosPayment.METHOD_CHOICES, required=False
+    )
+    payment_reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    retry_uuid = serializers.UUIDField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        branch = resolve_stock_branch_for_write(request.user, attrs.get("branch"))
+        executive = attrs["sales_executive"]
+        if executive.role not in {"staff", "manager"} or executive.branch_id != branch.pk:
+            raise serializers.ValidationError(
+                {
+                    "sales_executive": (
+                        "Select an active sales executive assigned to the selling branch."
+                    )
+                }
+            )
+        if not attrs["customer"].is_active:
+            raise serializers.ValidationError({"customer": "Select an active customer."})
+        if not attrs["lines"]:
+            raise serializers.ValidationError({"lines": "Add at least one item."})
+        if not attrs.get("payments"):
+            if attrs.get("payment_method"):
+                attrs["payments"] = [
+                    {
+                        "method": attrs.pop("payment_method"),
+                        "amount": None,
+                        "reference": attrs.pop("payment_reference", "").strip(),
+                    }
+                ]
+            else:
+                raise serializers.ValidationError(
+                    {"payments": "Provide at least one payment tender."}
+                )
+        elif not attrs["payments"]:
+            raise serializers.ValidationError(
+                {"payments": "Provide at least one payment tender."}
+            )
+        for payment in attrs["payments"]:
+            payment["reference"] = payment.get("reference", "").strip()
+        attrs.pop("payment_reference", None)
+        attrs["branch"] = branch
+        return attrs
+
+
+class PosBalanceCollectionSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    payments = PosPaymentTenderSerializer(many=True)
+    retry_uuid = serializers.UUIDField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        if not attrs["payments"]:
+            raise serializers.ValidationError(
+                {"payments": "Provide at least one payment tender."}
+            )
+        for payment in attrs["payments"]:
+            payment["reference"] = payment.get("reference", "").strip()
+        attrs["branch"] = resolve_stock_branch_for_write(
+            request.user, attrs.get("branch")
+        )
         return attrs
 
 

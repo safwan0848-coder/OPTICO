@@ -18,10 +18,13 @@ from .models import (
     BranchStock,
     Customer,
     ENTRY_TYPE_CHOICES,
+    STOCK_ENTRY_TYPE_CHOICES,
     Prescription,
     Product,
     ProductVariant,
+    PosInvoice,
     StockMovement,
+    User,
     normalize_phone_number,
 )
 from .permissions import (
@@ -42,6 +45,8 @@ from .serializers import (
     ProductSerializer,
     OpticoTokenObtainPairSerializer,
     PosQuoteSerializer,
+    PosFinalizeSerializer,
+    PosBalanceCollectionSerializer,
     current_stock_quantity,
     stock_is_established,
     validate_stock_item,
@@ -49,6 +54,11 @@ from .serializers import (
     StockMovementSerializer,
     StockSerializer,
     UserSerializer,
+)
+from .pos_sales import (
+    collect_invoice_balance,
+    finalize_sale,
+    invoice_payload,
 )
 
 
@@ -412,7 +422,7 @@ class StockBalanceView(APIView):
                 ),
                 "entry_types": [
                     {"value": value, "label": label}
-                    for value, label in ENTRY_TYPE_CHOICES
+                    for value, label in STOCK_ENTRY_TYPE_CHOICES
                 ],
                 "current_quantity": current,
                 "quantity": quantity,
@@ -435,6 +445,102 @@ class PosQuoteView(APIView):
         )
         serializer.is_valid(raise_exception=True)
         return Response(serializer.validated_data["quote"])
+
+
+class PosSalesExecutiveListView(APIView):
+    """List active sales staff assigned to the resolved selling branch."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        branch = resolve_stock_branch_for_write(
+            request.user, request.query_params.get("branch")
+        )
+        people = User.objects.filter(
+            branch=branch, is_active=True, role__in=["staff", "manager"]
+        ).order_by("full_name", "id")
+        return Response(
+            [
+                {"id": person.pk, "name": person.full_name, "email": person.email}
+                for person in people
+            ]
+        )
+
+
+class PosFinalizeView(APIView):
+    """Finalize one full-paid sale as a single database transaction."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = PosFinalizeSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        invoice, replayed = finalize_sale(
+            serializer.validated_data, request.user
+        )
+        invoice = PosInvoice.objects.select_related(
+            "branch", "customer", "sales_executive", "operator"
+        ).prefetch_related("lines", "payments").get(pk=invoice.pk)
+        payload = invoice_payload(invoice, replayed=replayed)
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class PosInvoiceDetailView(APIView):
+    """Branch-scoped read path for refreshing a finalized invoice."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        branch = resolve_stock_branch_for_write(
+            request.user, request.query_params.get("branch")
+        )
+        invoice = (
+            PosInvoice.objects.select_related(
+                "branch", "customer", "sales_executive", "operator"
+            )
+            .prefetch_related("lines", "payments")
+            .filter(pk=pk, branch=branch)
+            .first()
+        )
+        if invoice is None:
+            from rest_framework.exceptions import NotFound
+
+            raise NotFound("Invoice not found.")
+        return Response(invoice_payload(invoice))
+
+
+class PosInvoicePaymentView(APIView):
+    """Collect one or more balance tenders on an existing invoice."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        serializer = PosBalanceCollectionSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        invoice, replayed = collect_invoice_balance(
+            pk, data["branch"], data, request.user
+        )
+        invoice = (
+            PosInvoice.objects.select_related(
+                "branch", "customer", "sales_executive", "operator"
+            )
+            .prefetch_related("lines", "payments")
+            .get(pk=invoice.pk)
+        )
+        return Response(
+            invoice_payload(invoice, replayed=replayed),
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
 
 
 class StockEntryView(APIView):

@@ -23,6 +23,14 @@ import {
 const EMPTY_REGISTER = { name: "", phone: "", email: "", address: "", branch: "" };
 const EMPTY_DUPLICATES = { checked: false, exact: [], possible: [], acknowledged: false };
 
+function paymentMethodLabel(method) {
+  return { cash: "Cash", gpay: "GPay", card: "Card", upi: "UPI" }[method] || method;
+}
+
+function newTender(method = "cash", amount = "") {
+  return { method, amount: String(amount), reference: "" };
+}
+
 function initials(name) {
   return String(name || "?")
     .split(/\s+/)
@@ -69,6 +77,18 @@ export default function PosCheckoutPage() {
   const [quoteKey, setQuoteKey] = useState("");
   const [quoting, setQuoting] = useState(false);
   const [quoteError, setQuoteError] = useState("");
+  const [salesExecutives, setSalesExecutives] = useState([]);
+  const [salesExecutiveId, setSalesExecutiveId] = useState("");
+  const [executiveError, setExecutiveError] = useState("");
+  const [initialTenders, setInitialTenders] = useState([newTender()]);
+  const [balanceTenders, setBalanceTenders] = useState([newTender()]);
+  const [retryUuid, setRetryUuid] = useState("");
+  const [balanceRetryUuid, setBalanceRetryUuid] = useState("");
+  const [finalizing, setFinalizing] = useState(false);
+  const [collectingBalance, setCollectingBalance] = useState(false);
+  const [finalizeError, setFinalizeError] = useState("");
+  const [invoice, setInvoice] = useState(null);
+  const [refreshingInvoice, setRefreshingInvoice] = useState(false);
 
   const scanRef = useRef(null);
   const sellingBranchCode = isSuperAdmin ? branchCode : assignedBranchCode;
@@ -125,6 +145,37 @@ export default function PosCheckoutPage() {
   }, [branchCode, isSuperAdmin]);
 
   useEffect(() => {
+    if (!branchReady) {
+      setSalesExecutives([]);
+      setSalesExecutiveId("");
+      return undefined;
+    }
+    let active = true;
+    const params = isSuperAdmin ? { branch: sellingBranchCode } : {};
+    api
+      .get("/pos/sales-executives/", { params })
+      .then(({ data }) => {
+        if (!active) return;
+        const people = data || [];
+        setSalesExecutives(people);
+        setSalesExecutiveId((current) => {
+          if (people.some((person) => String(person.id) === String(current))) {
+            return current;
+          }
+          const signedIn = people.find((person) => person.email === user?.email);
+          return signedIn ? String(signedIn.id) : "";
+        });
+        setExecutiveError("");
+      })
+      .catch((err) => {
+        if (active) fail(err, "Could not load sales executives.", setExecutiveError);
+      });
+    return () => {
+      active = false;
+    };
+  }, [branchReady, isSuperAdmin, sellingBranchCode, navigate, user?.email]);
+
+  useEffect(() => {
     function onKeyDown(event) {
       if (event.key === "F2") {
         event.preventDefault();
@@ -139,6 +190,14 @@ export default function PosCheckoutPage() {
   }, [customerOpen]);
 
   const cartLines = useMemo(() => Object.values(cart), [cart]);
+  const initialTenderTotal = useMemo(
+    () => initialTenders.reduce((sum, tender) => sum + (Number(tender.amount) || 0), 0),
+    [initialTenders],
+  );
+  const balanceTenderTotal = useMemo(
+    () => balanceTenders.reduce((sum, tender) => sum + (Number(tender.amount) || 0), 0),
+    [balanceTenders],
+  );
   const currentQuoteKey = useMemo(
     () =>
       JSON.stringify({
@@ -157,9 +216,13 @@ export default function PosCheckoutPage() {
     setQuote(null);
     setQuoteKey("");
     setQuoteError("");
+    setRetryUuid("");
+    setFinalizeError("");
+    setInitialTenders([newTender()]);
   }
 
   function addItemToCart(product, variantId, quantity = 1) {
+    if (invoice) return false;
     const item = sellableItems(product).find(
       (entry) => (entry.variantId || null) === (variantId || null),
     );
@@ -212,6 +275,7 @@ export default function PosCheckoutPage() {
 
   const runSearch = useCallback(
     async (rawQuery = query, { autoAdd = false } = {}) => {
+      if (invoice) return;
       const text = String(rawQuery || "").trim();
       setQuery(text);
       setSearchError("");
@@ -267,7 +331,7 @@ export default function PosCheckoutPage() {
         setSearching(false);
       }
     },
-    [addItemToCart, branchReady, isSuperAdmin, query, sellingBranchCode, navigate],
+    [addItemToCart, branchReady, isSuperAdmin, query, sellingBranchCode, navigate, invoice],
   );
 
   function handleSearchSubmit(event) {
@@ -276,6 +340,7 @@ export default function PosCheckoutPage() {
   }
 
   function changeQuantity(key, delta) {
+    if (invoice) return;
     const line = cart[key];
     if (!line) return;
     const next = line.quantity + delta;
@@ -295,6 +360,7 @@ export default function PosCheckoutPage() {
   }
 
   function removeLine(key) {
+    if (invoice) return;
     setCart((current) => {
       const next = { ...current };
       delete next[key];
@@ -304,12 +370,14 @@ export default function PosCheckoutPage() {
   }
 
   function clearCart() {
+    if (invoice) return;
     setCart({});
     setNotice("Cart cleared.");
     invalidateQuote();
   }
 
   async function requestQuote() {
+    if (invoice) return;
     if (cartLines.length === 0) {
       setQuoteError("Add at least one item before requesting a quote.");
       return;
@@ -333,6 +401,26 @@ export default function PosCheckoutPage() {
         }),
       );
       setQuote(data);
+      setInvoice(null);
+      setFinalizeError("");
+      if (data.payment_methods?.length) {
+        setInitialTenders((current) => {
+          if (
+            current.length === 1 &&
+            (!current[0].amount || Number(current[0].amount) <= 0)
+          ) {
+            return [newTender(data.payment_methods[0], data.final_payable || "")];
+          }
+          return current.map((tender) => ({
+            ...tender,
+            method: data.payment_methods.includes(tender.method)
+              ? tender.method
+              : data.payment_methods[0],
+          }));
+        });
+      } else {
+        setInitialTenders([newTender()]);
+      }
       setQuoteKey(
         JSON.stringify({
           branch: sellingBranchCode,
@@ -353,7 +441,171 @@ export default function PosCheckoutPage() {
     }
   }
 
+  async function finalizeSale() {
+    if (finalizing || !quoteIsFresh || !quote?.finalization_enabled) return;
+    if (cartLines.length === 0 || quote.status === "blocked") {
+      setFinalizeError("Resolve cart availability before finalizing.");
+      return;
+    }
+    if (!customer?.id) {
+      setFinalizeError("Select a customer before finalizing the sale.");
+      return;
+    }
+    if (!salesExecutiveId) {
+      setFinalizeError("Select the sales executive for this sale.");
+      return;
+    }
+    const payments = initialTenders
+      .filter((tender) => Number(tender.amount) > 0)
+      .map((tender) => ({
+        method: tender.method,
+        amount: Number(tender.amount).toFixed(2),
+        reference: tender.reference.trim(),
+      }));
+    if (payments.length === 0) {
+      setFinalizeError("Enter at least one payment amount.");
+      return;
+    }
+    if (initialTenderTotal > Number(quote.final_payable)) {
+      setFinalizeError("Collection cannot exceed the invoice total.");
+      return;
+    }
+    const requestKey = retryUuid || window.crypto.randomUUID();
+    setRetryUuid(requestKey);
+    const payload = {
+      customer: customer.id,
+      sales_executive: Number(salesExecutiveId),
+      lines: cartLines.map((line) => ({
+        product: line.productId,
+        ...(line.variantId ? { variant: line.variantId } : {}),
+        quantity: line.quantity,
+      })),
+      payments,
+      retry_uuid: requestKey,
+    };
+    if (isSuperAdmin) payload.branch = sellingBranchCode;
+    try {
+      setFinalizing(true);
+      setFinalizeError("");
+      const { data } = await api.post("/pos/finalize/", payload);
+      setInvoice(data);
+      setQuoteError("");
+      setBalanceTenders(
+        data.balance !== "0.00"
+          ? [
+              newTender(
+                data.rules_snapshot?.payment_methods?.[0] || "cash",
+                data.balance,
+              ),
+            ]
+          : [newTender(data.rules_snapshot?.payment_methods?.[0] || "cash")],
+      );
+      setBalanceRetryUuid("");
+      setNotice(
+        `Invoice ${data.invoice_number} issued · ${data.status.replaceAll("_", " ")}.`,
+      );
+    } catch (err) {
+      fail(err, "The sale could not be finalized.", setFinalizeError);
+    } finally {
+      setFinalizing(false);
+    }
+  }
+
+  function updateTenders(setter, index, field, value, balance = false) {
+    setter((current) =>
+      current.map((tender, itemIndex) =>
+        itemIndex === index ? { ...tender, [field]: value } : tender,
+      ),
+    );
+    if (balance) setBalanceRetryUuid("");
+    else setRetryUuid("");
+    setFinalizeError("");
+  }
+
+  async function collectBalance() {
+    if (!invoice?.id || collectingBalance) return;
+    const payments = balanceTenders
+      .filter((tender) => Number(tender.amount) > 0)
+      .map((tender) => ({
+        method: tender.method,
+        amount: Number(tender.amount).toFixed(2),
+        reference: tender.reference.trim(),
+      }));
+    if (payments.length === 0) {
+      setFinalizeError("Enter at least one balance payment amount.");
+      return;
+    }
+    if (balanceTenderTotal > Number(invoice.balance)) {
+      setFinalizeError("Collection cannot exceed the outstanding balance.");
+      return;
+    }
+    const requestKey = balanceRetryUuid || window.crypto.randomUUID();
+    setBalanceRetryUuid(requestKey);
+    const payload = { payments, retry_uuid: requestKey };
+    if (isSuperAdmin) payload.branch = sellingBranchCode;
+    try {
+      setCollectingBalance(true);
+      setFinalizeError("");
+      const { data } = await api.post(
+        `/pos/invoices/${invoice.id}/payments/`,
+        payload,
+      );
+      setInvoice(data);
+      setBalanceTenders(
+        data.balance !== "0.00"
+          ? [
+              newTender(
+                balanceTenders[0]?.method || "cash",
+                data.balance,
+              ),
+            ]
+          : [newTender(balanceTenders[0]?.method || "cash")],
+      );
+      setBalanceRetryUuid("");
+      setNotice(
+        data.balance === "0.00"
+          ? `Invoice ${data.invoice_number} fully paid.`
+          : `Balance collected. ${formatCurrency(data.balance)} remains.`,
+      );
+    } catch (err) {
+      fail(err, "The balance could not be collected.", setFinalizeError);
+    } finally {
+      setCollectingBalance(false);
+    }
+  }
+
+  async function refreshInvoice() {
+    if (!invoice?.id || refreshingInvoice) return;
+    try {
+      setRefreshingInvoice(true);
+      const params = isSuperAdmin ? { branch: sellingBranchCode } : {};
+      const { data } = await api.get(`/pos/invoices/${invoice.id}/`, { params });
+      setInvoice(data);
+      setFinalizeError("");
+    } catch (err) {
+      fail(err, "The invoice could not be refreshed.", setFinalizeError);
+    } finally {
+      setRefreshingInvoice(false);
+    }
+  }
+
+  function startNewSale() {
+    setInvoice(null);
+    setCart({});
+    setCustomer(null);
+    setQuote(null);
+    setQuoteKey("");
+    setRetryUuid("");
+    setBalanceRetryUuid("");
+    setInitialTenders([newTender()]);
+    setBalanceTenders([newTender()]);
+    setFinalizeError("");
+    setNotice("Ready for a new sale.");
+    setSearchError("");
+  }
+
   function openCustomer(mode = "search") {
+    if (invoice) return;
     setCustomerMode(mode);
     setCustomerOpen(true);
     setCustomerError("");
@@ -365,6 +617,7 @@ export default function PosCheckoutPage() {
   }
 
   function selectCustomer(row) {
+    if (invoice) return;
     setCustomer(row);
     setCustomerOpen(false);
     setNotice(`Customer selected: ${row.name}.`);
@@ -990,7 +1243,7 @@ export default function PosCheckoutPage() {
                               {line.variant_name ? ` · ${line.variant_name}` : ""}
                             </span>
                             <span className="font-label-md text-label-md font-semibold whitespace-nowrap">
-                              {formatCurrency(line.line_subtotal)}
+                              {formatCurrency(line.line_total || line.line_subtotal)}
                             </span>
                           </div>
                           <span className="font-body-sm text-body-sm text-on-surface-variant">
@@ -1014,20 +1267,30 @@ export default function PosCheckoutPage() {
                       </span>
                     </div>
                     <div className="flex justify-between items-center font-body-md text-body-md text-on-surface-variant">
-                      <span>Discount / GST / round off</span>
-                      <span className="font-mono text-on-surface-variant">not calculated</span>
+                      <span>GST · {quote.gst_price_basis || "price basis pending"}</span>
+                      <span className="font-mono text-on-surface-variant">
+                        {quote.gst_amount == null ? "pending rules" : formatCurrency(quote.gst_amount)}
+                      </span>
                     </div>
+                    {quote.taxable_subtotal != null && (
+                      <div className="flex justify-between items-center font-body-md text-body-md text-on-surface-variant">
+                        <span>Taxable value</span>
+                        <span className="font-mono">{formatCurrency(quote.taxable_subtotal)}</span>
+                      </div>
+                    )}
                     <div className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm">
                       <div>
                         <span className="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant font-semibold block">
                           Final payable
                         </span>
                         <span className="font-body-sm text-body-sm text-on-surface-variant">
-                          {quote.final_payable_status}
+                          {quote.final_payable_status.replaceAll("_", " ")}
                         </span>
                       </div>
                       <span className="font-headline-md text-headline-md text-secondary font-bold">
-                        Pending
+                        {quote.final_payable == null
+                          ? "Pending"
+                          : formatCurrency(quote.final_payable)}
                       </span>
                     </div>
 
@@ -1046,17 +1309,462 @@ export default function PosCheckoutPage() {
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  disabled
-                  className="w-full py-3 px-space-lg rounded-xl bg-surface-container-high text-on-surface-variant font-headline-md text-body-lg font-bold flex items-center justify-center gap-space-xs cursor-not-allowed"
-                >
-                  <span className="material-symbols-outlined text-[18px]">lock</span>
-                  <span>Payment &amp; invoice unavailable in this slice</span>
-                </button>
-                <p className="font-body-sm text-body-sm text-on-surface-variant text-center mb-0">
-                  Read-only review. No discount, payment, invoice, or stock movement is created.
-                </p>
+                {quote && !invoice && (
+                  <div className="flex flex-col gap-space-sm">
+                    <div className="bg-surface-container-lowest p-space-md rounded-xl shadow-sm flex flex-col gap-space-sm">
+                      <div className="flex items-center justify-between gap-space-sm">
+                        <h3 className="font-headline-md text-headline-md text-on-surface mb-0">
+                          Payment Collection
+                        </h3>
+                        <span className="px-space-xs py-0.5 rounded bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                          Split payment · full or advance
+                        </span>
+                      </div>
+                      <label className="font-label-sm text-label-sm text-on-surface-variant">
+                        Sales executive
+                        <select
+                          aria-label="Sales executive"
+                          value={salesExecutiveId}
+                          onChange={(event) => {
+                            setSalesExecutiveId(event.target.value);
+                            setRetryUuid("");
+                          }}
+                          disabled={!quote.finalization_enabled || finalizing}
+                          className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-low text-on-surface font-body-md text-body-md"
+                        >
+                          <option value="">Select sales executive…</option>
+                          {salesExecutives.map((person) => (
+                            <option key={person.id} value={person.id}>
+                              {person.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {executiveError && (
+                        <span className="font-body-sm text-body-sm text-error">
+                          {executiveError}
+                        </span>
+                      )}
+                      <div className="flex flex-col gap-space-sm">
+                        {initialTenders.map((tender, index) => (
+                          <div
+                            key={`initial-tender-${index}`}
+                            className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-space-xs"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-label-sm text-label-sm text-on-surface-variant">
+                                Tender {index + 1}
+                              </span>
+                              {initialTenders.length > 1 && (
+                                <button
+                                  type="button"
+                                  aria-label={`Remove tender ${index + 1}`}
+                                  onClick={() => {
+                                    setInitialTenders((current) =>
+                                      current.filter((_, itemIndex) => itemIndex !== index),
+                                    );
+                                    setRetryUuid("");
+                                  }}
+                                  className="text-error bg-transparent font-label-sm text-label-sm"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Payment mode
+                                <select
+                                  aria-label={`Tender ${index + 1} payment mode`}
+                                  value={tender.method}
+                                  onChange={(event) =>
+                                    updateTenders(
+                                      setInitialTenders,
+                                      index,
+                                      "method",
+                                      event.target.value,
+                                    )
+                                  }
+                                  disabled={!quote.finalization_enabled || finalizing}
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                                >
+                                  {(quote.payment_methods || []).map((method) => (
+                                    <option key={method} value={method}>
+                                      {paymentMethodLabel(method)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Amount
+                                <input
+                                  aria-label={`Tender ${index + 1} amount`}
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  inputMode="decimal"
+                                  value={tender.amount}
+                                  onChange={(event) =>
+                                    updateTenders(
+                                      setInitialTenders,
+                                      index,
+                                      "amount",
+                                      event.target.value,
+                                    )
+                                  }
+                                  disabled={!quote.finalization_enabled || finalizing}
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                                />
+                              </label>
+                            </div>
+                            {quote.payment_reference_required?.includes(tender.method) && (
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Payment reference · required
+                                <input
+                                  aria-label={`Tender ${index + 1} payment reference`}
+                                  value={tender.reference}
+                                  onChange={(event) =>
+                                    updateTenders(
+                                      setInitialTenders,
+                                      index,
+                                      "reference",
+                                      event.target.value,
+                                    )
+                                  }
+                                  disabled={!quote.finalization_enabled || finalizing}
+                                  maxLength={120}
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const method =
+                              (quote.payment_methods || []).find(
+                                (candidate) =>
+                                  !initialTenders.some((tender) => tender.method === candidate),
+                              ) || quote.payment_methods?.[0] || "cash";
+                            setInitialTenders((current) => [...current, newTender(method)]);
+                            setRetryUuid("");
+                          }}
+                          disabled={!quote.finalization_enabled || finalizing}
+                          className="h-9 rounded-lg bg-surface-container text-on-surface font-label-md text-label-md"
+                        >
+                          + Add tender
+                        </button>
+                      </div>
+                      <div className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm">
+                        <div>
+                          <span className="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant font-semibold block">
+                            {initialTenderTotal >= Number(quote.final_payable || 0)
+                              ? "Full payment"
+                              : "Advance collected"}
+                          </span>
+                          <span className="font-body-sm text-body-sm text-on-surface-variant">
+                            Outstanding after this collection
+                          </span>
+                        </div>
+                        <strong className="font-mono text-on-surface">
+                          {formatCurrency(
+                            Math.max(Number(quote.final_payable || 0) - initialTenderTotal, 0),
+                          )}
+                        </strong>
+                      </div>
+                      <div className="p-space-sm rounded-lg bg-surface-container-low text-on-surface-variant font-body-sm text-body-sm">
+                        Server-calculated total:{" "}
+                        {quote.final_payable == null
+                          ? "amount pending"
+                          : formatCurrency(quote.final_payable)}
+                        . Enter the full total for settlement, or a smaller amount for an advance.
+                      </div>
+                    </div>
+                    {finalizeError && (
+                      <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                        {finalizeError}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={finalizeSale}
+                      disabled={
+                        finalizing ||
+                        !quoteIsFresh ||
+                        !quote.finalization_enabled ||
+                        quote.status === "blocked" ||
+                        !customer?.id ||
+                        !salesExecutiveId ||
+                        initialTenderTotal <= 0 ||
+                        initialTenderTotal > Number(quote.final_payable || 0)
+                      }
+                      className="w-full py-3 px-space-lg rounded-xl bg-primary hover:bg-on-surface text-on-primary font-headline-md text-body-lg font-bold flex items-center justify-center gap-space-xs shadow-sm"
+                    >
+                      <span className="material-symbols-outlined text-[18px]">
+                        {quote.finalization_enabled ? "payments" : "lock"}
+                      </span>
+                      <span>
+                        {finalizing
+                          ? "Finalizing sale…"
+                          : quote.finalization_enabled
+                            ? initialTenderTotal >= Number(quote.final_payable || 0)
+                              ? `Collect ${formatCurrency(initialTenderTotal)} & issue invoice`
+                              : `Record advance ${formatCurrency(initialTenderTotal)} & issue invoice`
+                            : "Finalization disabled until client settings"}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {invoice && (
+                  <section className="bg-surface-container-lowest p-space-md rounded-xl shadow-sm flex flex-col gap-space-sm" aria-label="Finalized invoice">
+                    <div className="p-space-sm rounded-lg bg-tertiary-container text-tertiary-fixed-dim">
+                      <div className="font-label-sm text-label-sm uppercase">
+                        {invoice.status === "paid" ? "Paid · invoice issued" : "Advance received · balance due"}
+                      </div>
+                      <div className="font-headline-md text-headline-md font-bold">
+                        {invoice.invoice_number}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap justify-between gap-space-sm font-body-sm text-body-sm text-on-surface-variant">
+                      <span>Customer: <strong className="text-on-surface">{invoice.customer?.name}</strong></span>
+                      <span>Branch: <strong className="text-on-surface">{invoice.branch?.code}</strong></span>
+                      <span>Sales executive: <strong className="text-on-surface">{invoice.sales_executive?.name}</strong></span>
+                      <span>Operator: <strong className="text-on-surface">{invoice.operator?.name}</strong></span>
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {invoice.lines.map((line) => (
+                        <div key={line.id} className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm font-body-sm text-body-sm">
+                          <span>{line.product_name || line.name}{line.variant_name ? ` · ${line.variant_name}` : ""} · {line.quantity} × {formatCurrency(line.unit_price)}</span>
+                          <strong className="font-mono text-on-surface">{formatCurrency(line.line_total)}</strong>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-1 font-body-md text-body-md">
+                      <div className="flex justify-between"><span>Taxable value</span><strong>{formatCurrency(invoice.taxable_subtotal)}</strong></div>
+                      <div className="flex justify-between"><span>GST</span><strong>{formatCurrency(invoice.gst_amount)}</strong></div>
+                      <div className="flex justify-between font-semibold text-on-surface"><span>Invoice total</span><strong>{formatCurrency(invoice.total)}</strong></div>
+                      <div className="flex justify-between"><span>Paid</span><strong className="text-tertiary-container">{formatCurrency(invoice.paid)}</strong></div>
+                      <div className="flex justify-between"><span>Balance due</span><strong className={Number(invoice.balance) > 0 ? "text-error" : "text-tertiary-container"}>{formatCurrency(invoice.balance)}</strong></div>
+                      <div className="flex justify-between"><span>Invoice status</span><strong className="capitalize">{invoice.status.replaceAll("_", " ")}</strong></div>
+                    </div>
+                    <div className="flex flex-col gap-space-xs">
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-label-md text-label-md font-semibold text-on-surface mb-0">
+                          Payment History
+                        </h4>
+                        <span className="px-space-xs py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                          {invoice.payments?.length || 0} tenders
+                        </span>
+                      </div>
+                      {(invoice.payments || []).map((payment, index) => (
+                        <div
+                          key={payment.id}
+                          className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm font-body-sm text-body-sm"
+                        >
+                          <span>
+                            {index + 1}. {paymentMethodLabel(payment.method)}
+                            {payment.reference ? ` · Ref ${payment.reference}` : ""}
+                          </span>
+                          <strong className="font-mono text-on-surface">{formatCurrency(payment.amount)}</strong>
+                        </div>
+                      ))}
+                    </div>
+                    {Number(invoice.balance) > 0 ? (
+                      <div className="p-space-md rounded-xl bg-surface-container-low flex flex-col gap-space-sm">
+                        <div className="flex items-center justify-between gap-space-xs">
+                          <h4 className="font-headline-md text-headline-md text-on-surface mb-0">
+                            Collect Remaining Balance
+                          </h4>
+                          <span className="px-space-xs py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                            Same invoice
+                          </span>
+                        </div>
+                        <div className="p-space-sm rounded-lg bg-error-container/70 flex items-center justify-between gap-space-sm">
+                          <span className="font-label-sm text-label-sm uppercase tracking-wider text-on-error-container font-semibold">
+                            Amount due now
+                          </span>
+                          <strong className="font-headline-md text-headline-md text-error">
+                            {formatCurrency(invoice.balance)}
+                          </strong>
+                        </div>
+                        {balanceTenders.map((tender, index) => (
+                          <div
+                            key={`balance-tender-${index}`}
+                            className="p-space-sm rounded-lg bg-surface-container-lowest flex flex-col gap-space-xs"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-label-sm text-label-sm text-on-surface-variant">
+                                Balance tender {index + 1}
+                              </span>
+                              {balanceTenders.length > 1 && (
+                                <button
+                                  type="button"
+                                  aria-label={`Remove balance tender ${index + 1}`}
+                                  onClick={() => {
+                                    setBalanceTenders((current) =>
+                                      current.filter((_, itemIndex) => itemIndex !== index),
+                                    );
+                                    setBalanceRetryUuid("");
+                                  }}
+                                  className="text-error bg-transparent font-label-sm text-label-sm"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Payment mode
+                                <select
+                                  aria-label={`Balance tender ${index + 1} payment mode`}
+                                  value={tender.method}
+                                  onChange={(event) =>
+                                    updateTenders(
+                                      setBalanceTenders,
+                                      index,
+                                      "method",
+                                      event.target.value,
+                                      true,
+                                    )
+                                  }
+                                  disabled={collectingBalance}
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-low text-on-surface font-body-md text-body-md"
+                                >
+                                  {(invoice.rules_snapshot?.payment_methods || []).map((method) => (
+                                    <option key={method} value={method}>
+                                      {paymentMethodLabel(method)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Amount
+                                <input
+                                  aria-label={`Balance tender ${index + 1} amount`}
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  inputMode="decimal"
+                                  value={tender.amount}
+                                  onChange={(event) =>
+                                    updateTenders(
+                                      setBalanceTenders,
+                                      index,
+                                      "amount",
+                                      event.target.value,
+                                      true,
+                                    )
+                                  }
+                                  disabled={collectingBalance}
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-low text-on-surface font-body-md text-body-md"
+                                />
+                              </label>
+                            </div>
+                            {invoice.rules_snapshot?.payment_reference_required?.includes(tender.method) && (
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Payment reference · required
+                                <input
+                                  aria-label={`Balance tender ${index + 1} payment reference`}
+                                  value={tender.reference}
+                                  onChange={(event) =>
+                                    updateTenders(
+                                      setBalanceTenders,
+                                      index,
+                                      "reference",
+                                      event.target.value,
+                                      true,
+                                    )
+                                  }
+                                  disabled={collectingBalance}
+                                  maxLength={120}
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-low text-on-surface font-body-md text-body-md"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const methods = invoice.rules_snapshot?.payment_methods || [];
+                            const method =
+                              methods.find(
+                                (candidate) =>
+                                  !balanceTenders.some((tender) => tender.method === candidate),
+                              ) || methods[0] || "cash";
+                            setBalanceTenders((current) => [...current, newTender(method)]);
+                            setBalanceRetryUuid("");
+                          }}
+                          disabled={collectingBalance}
+                          className="h-9 rounded-lg bg-surface-container text-on-surface font-label-md text-label-md"
+                        >
+                          + Add balance tender
+                        </button>
+                        <div className="flex items-center justify-between font-label-md text-label-md">
+                          <span>Collection total</span>
+                          <strong>{formatCurrency(balanceTenderTotal)}</strong>
+                        </div>
+                        {balanceTenderTotal > Number(invoice.balance) && (
+                          <div role="alert" className="font-body-sm text-body-sm text-error">
+                            Collection cannot exceed the invoice balance.
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={collectBalance}
+                          disabled={
+                            collectingBalance ||
+                            balanceTenderTotal <= 0 ||
+                            balanceTenderTotal > Number(invoice.balance)
+                          }
+                          className="w-full h-11 rounded-xl bg-primary hover:bg-inverse-surface text-on-primary font-label-md text-label-md font-semibold"
+                        >
+                          {collectingBalance
+                            ? "Collecting balance…"
+                            : `Collect ${formatCurrency(balanceTenderTotal)} balance`}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="p-space-sm rounded-lg bg-tertiary-container/10 text-tertiary-container font-label-md text-label-md font-semibold">
+                        Invoice fully settled · balance ₹0.00
+                      </div>
+                    )}
+                    {finalizeError && (
+                      <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                        {finalizeError}
+                      </div>
+                    )}
+                    <div className="flex gap-space-sm">
+                      <button
+                        type="button"
+                        onClick={refreshInvoice}
+                        disabled={refreshingInvoice}
+                        className="flex-1 h-10 rounded-lg bg-surface-container text-on-surface font-label-md text-label-md"
+                      >
+                        {refreshingInvoice ? "Refreshing…" : "Refresh invoice"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={startNewSale}
+                        className="flex-1 h-10 rounded-lg bg-primary text-on-primary font-label-md text-label-md"
+                      >
+                        Start new sale
+                      </button>
+                    </div>
+                    {finalizeError && (
+                      <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                        {finalizeError}
+                      </div>
+                    )}
+                  </section>
+                )}
+                {!invoice && (
+                  <p className="font-body-sm text-body-sm text-on-surface-variant text-center mb-0">
+                    Finalization rechecks branch stock and commits the invoice, payment and stock movement atomically.
+                  </p>
+                )}
               </div>
             </div>
           </div>

@@ -18,6 +18,10 @@ from rest_framework.test import APITestCase
 from .models import (
     Branch,
     BranchStock,
+    PosInvoice,
+    PosInvoiceLine,
+    PosPaymentBatch,
+    PosPayment,
     Customer,
     Prescription,
     Product,
@@ -2331,8 +2335,10 @@ class PosCheckoutQuoteApiTests(APITestCase):
             response.data["final_payable_status"], "pending_business_rules"
         )
         self.assertEqual(
-            {rule["code"] for rule in response.data["unresolved_rules"]},
-            {"gst_price_basis", "rounding_rule"},
+            {"gst_price_basis", "rounding_rule"}.issubset(
+                {rule["code"] for rule in response.data["unresolved_rules"]}
+            ),
+            True,
         )
         after = BranchStock.objects.get(
             branch=self.branch_a, product=self.simple, variant=None
@@ -2403,3 +2409,294 @@ class PosCheckoutQuoteApiTests(APITestCase):
         explicit = self.post_quote(self.quote_payload(branch="POQB"))
         self.assertEqual(explicit.status_code, status.HTTP_200_OK, explicit.data)
         self.assertEqual(explicit.data["branch"]["code"], "POQB")
+
+
+POS_PAYMENT_QA_RULES = {
+    "finalization_enabled": True,
+    "gst_price_basis": "exclusive",
+    "rounding_rule": "line_half_up",
+    "invoice_number_pattern": "{prefix}-{year}-{sequence:06d}",
+    "invoice_sequence_reset": "yearly",
+    "payment_methods": ["cash", "gpay", "card"],
+    "payment_reference_required": [],
+}
+
+
+class PosPaymentApiTests(APITestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="PAYA", name="Payments QA A")
+        cls.branch_b = Branch.objects.create(code="PAYB", name="Payments QA B")
+        cls.operator = User.objects.create_user(
+            "payments.operator@optico.local",
+            "Payments@12345",
+            full_name="Payment Operator",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.executive = User.objects.create_user(
+            "payments.executive@optico.local",
+            "Payments@12345",
+            full_name="Sales Executive",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.other_staff = User.objects.create_user(
+            "payments.other@optico.local",
+            "Payments@12345",
+            full_name="Other Branch Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch_b,
+        )
+        cls.customer = Customer.objects.create(
+            name="POS Payment Customer",
+            phone="9000000091",
+            originating_branch=cls.branch_b,
+            created_by=cls.other_staff,
+            updated_by=cls.other_staff,
+        )
+        cls.product = Product.objects.create(
+            sku="PAYMENT-SKU-01",
+            barcode="PAYMENT-BAR-01",
+            name="Payment QA Frame",
+            category="Frames",
+            sell_price=Decimal("1250.00"),
+            gst_rate=Decimal("12.00"),
+        )
+        cls.stock = BranchStock.objects.create(
+            branch=cls.branch_a, product=cls.product, quantity_on_hand=8
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.operator)
+
+    def sale_payload(self, **overrides):
+        payload = {
+            "customer": self.customer.pk,
+            "sales_executive": self.executive.pk,
+            "lines": [{"product": self.product.pk, "quantity": 1}],
+            "payments": [{"method": "cash", "amount": "1400.00"}],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_quote_and_finalization_share_config_and_snapshot_totals(self):
+        quote = self.client.post(
+            "/api/pos/quote/",
+            {"customer": self.customer.pk, "lines": [{"product": self.product.pk, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(quote.status_code, status.HTTP_200_OK, quote.data)
+        self.assertEqual(quote.data["final_payable"], "1400.00")
+        self.assertEqual(quote.data["gst_amount"], "150.00")
+        self.assertTrue(quote.data["finalization_enabled"])
+
+        response = self.client.post(
+            "/api/pos/finalize/",
+            self.sale_payload(
+                payments=[
+                    {"method": "cash", "amount": "500.00"},
+                    {"method": "gpay", "amount": "900.00"},
+                ]
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["status"], "paid")
+        self.assertEqual(response.data["total"], quote.data["final_payable"])
+        self.assertEqual(response.data["taxable_subtotal"], "1250.00")
+        self.assertEqual(response.data["gst_amount"], "150.00")
+        self.assertEqual(response.data["paid"], "1400.00")
+        self.assertEqual(response.data["balance"], "0.00")
+        self.assertEqual(response.data["operator"]["id"], self.operator.pk)
+        self.assertEqual(response.data["sales_executive"]["id"], self.executive.pk)
+        self.assertEqual(response.data["rules_snapshot"]["gst_price_basis"], "exclusive")
+        self.assertEqual(PosInvoice.objects.count(), 1)
+        self.assertEqual(PosInvoiceLine.objects.count(), 1)
+        self.assertEqual(PosPayment.objects.count(), 2)
+        self.assertEqual(StockMovement.objects.filter(entry_type="sale_deduction").count(), 1)
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.quantity_on_hand, 7)
+        movement = StockMovement.objects.get(entry_type="sale_deduction")
+        self.assertEqual(movement.quantity_removed, 1)
+        self.assertEqual(movement.balance_after, 7)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_retry_uuid_replays_invoice_without_repeating_stock_payment_or_movement(self):
+        payload = self.sale_payload()
+        payload["payments"] = [
+            {"method": "cash", "amount": "500.00"},
+            {"method": "card", "amount": "900.00", "reference": "CARD-RETRY-1"},
+        ]
+        first = self.client.post("/api/pos/finalize/", payload, format="json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        retry = self.client.post("/api/pos/finalize/", payload, format="json")
+        self.assertEqual(retry.status_code, status.HTTP_200_OK, retry.data)
+        self.assertTrue(retry.data["replayed"])
+        self.assertEqual(retry.data["id"], first.data["id"])
+        self.assertEqual(PosInvoice.objects.count(), 1)
+        self.assertEqual(PosPayment.objects.count(), 2)
+        self.assertEqual(StockMovement.objects.filter(entry_type="sale_deduction").count(), 1)
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.quantity_on_hand, 7)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_split_advance_then_balance_collection_is_retry_safe_and_stock_neutral(self):
+        advance_payload = self.sale_payload(
+            payments=[
+                {"method": "cash", "amount": "200.00"},
+                {"method": "gpay", "amount": "300.00", "reference": "GPAY-ADV-1"},
+            ]
+        )
+        sale = self.client.post(
+            "/api/pos/finalize/", advance_payload, format="json"
+        )
+        self.assertEqual(sale.status_code, status.HTTP_201_CREATED, sale.data)
+        self.assertEqual(sale.data["invoice_number"], "P-2026-000001")
+        self.assertEqual(sale.data["total"], "1400.00")
+        self.assertEqual(sale.data["paid"], "500.00")
+        self.assertEqual(sale.data["balance"], "900.00")
+        self.assertEqual(sale.data["status"], "partially_paid")
+        self.assertEqual(len(sale.data["payments"]), 2)
+
+        balance_payload = {
+            "retry_uuid": str(uuid.uuid4()),
+            "payments": [
+                {"method": "gpay", "amount": "700.00", "reference": "GPAY-BAL-1"},
+                {"method": "card", "amount": "200.00", "reference": "CARD-BAL-1"},
+            ],
+        }
+        collected = self.client.post(
+            f"/api/pos/invoices/{sale.data['id']}/payments/",
+            balance_payload,
+            format="json",
+        )
+        self.assertEqual(
+            collected.status_code, status.HTTP_201_CREATED, collected.data
+        )
+        self.assertEqual(collected.data["paid"], "1400.00")
+        self.assertEqual(collected.data["balance"], "0.00")
+        self.assertEqual(collected.data["status"], "paid")
+        self.assertEqual(len(collected.data["payments"]), 4)
+
+        replay = self.client.post(
+            f"/api/pos/invoices/{sale.data['id']}/payments/",
+            balance_payload,
+            format="json",
+        )
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(PosPaymentBatch.objects.count(), 2)
+        self.assertEqual(PosPayment.objects.count(), 4)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="sale_deduction").count(), 1
+        )
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.quantity_on_hand, 7)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_overcollection_and_cross_branch_balance_collection_are_rejected(self):
+        sale = self.client.post(
+            "/api/pos/finalize/",
+            self.sale_payload(
+                payments=[{"method": "cash", "amount": "400.00"}]
+            ),
+            format="json",
+        )
+        self.assertEqual(sale.status_code, status.HTTP_201_CREATED, sale.data)
+        too_much = self.client.post(
+            f"/api/pos/invoices/{sale.data['id']}/payments/",
+            {
+                "retry_uuid": str(uuid.uuid4()),
+                "payments": [{"method": "card", "amount": "1001.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(too_much.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(PosPayment.objects.count(), 1)
+        self.client.force_authenticate(user=self.other_staff)
+        hidden = self.client.post(
+            f"/api/pos/invoices/{sale.data['id']}/payments/",
+            {
+                "retry_uuid": str(uuid.uuid4()),
+                "payments": [{"method": "cash", "amount": "1.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_invoice_prefix_initial_collisions_are_given_distinct_suggestions(self):
+        self.assertEqual(self.branch_a.invoice_prefix, "P")
+        self.assertEqual(self.branch_b.invoice_prefix, "P2")
+        self.branch_b.invoice_prefix = "Q"
+        self.branch_b.save(update_fields=["invoice_prefix"])
+        self.assertEqual(self.branch_b.invoice_prefix, "Q")
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_insufficient_stock_rolls_back_invoice_payment_and_stock_movement(self):
+        payload = self.sale_payload(lines=[{"product": self.product.pk, "quantity": 9}])
+        response = self.client.post("/api/pos/finalize/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.data)
+        self.assertEqual(PosInvoice.objects.count(), 0)
+        self.assertEqual(PosPayment.objects.count(), 0)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.quantity_on_hand, 8)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_branch_access_sales_executive_and_invoice_refresh_are_enforced(self):
+        employees = self.client.get("/api/pos/sales-executives/")
+        self.assertEqual(employees.status_code, status.HTTP_200_OK)
+        self.assertEqual({row["id"] for row in employees.data}, {self.operator.pk, self.executive.pk})
+        forbidden = self.client.get(
+            "/api/pos/sales-executives/", {"branch": "PAYB"}
+        )
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        bad_branch = self.client.post(
+            "/api/pos/finalize/", self.sale_payload(branch="PAYB"), format="json"
+        )
+        self.assertEqual(bad_branch.status_code, status.HTTP_403_FORBIDDEN)
+        bad_executive = self.client.post(
+            "/api/pos/finalize/",
+            self.sale_payload(sales_executive=self.other_staff.pk),
+            format="json",
+        )
+        self.assertEqual(bad_executive.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("sales_executive", bad_executive.data)
+
+        finalized = self.client.post(
+            "/api/pos/finalize/", self.sale_payload(), format="json"
+        )
+        self.assertEqual(finalized.status_code, status.HTTP_201_CREATED)
+        # Product price changes must not rewrite the finalized line snapshot.
+        self.product.sell_price = Decimal("3000.00")
+        self.product.save(update_fields=["sell_price"])
+        refresh = self.client.get(f"/api/pos/invoices/{finalized.data['id']}/")
+        self.assertEqual(refresh.status_code, status.HTTP_200_OK, refresh.data)
+        self.assertEqual(refresh.data["lines"][0]["unit_price"], "1250.00")
+        self.assertEqual(refresh.data["total"], "1400.00")
+
+        self.client.force_authenticate(user=self.other_staff)
+        hidden = self.client.get(f"/api/pos/invoices/{finalized.data['id']}/")
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(OPTICO_POS_RULES={})
+    def test_unconfigured_client_rules_keep_finalization_disabled(self):
+        quote = self.client.post(
+            "/api/pos/quote/",
+            {"lines": [{"product": self.product.pk, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(quote.status_code, status.HTTP_200_OK)
+        self.assertFalse(quote.data["finalization_enabled"])
+        self.assertIsNone(quote.data["final_payable"])
+        response = self.client.post(
+            "/api/pos/finalize/", self.sale_payload(), format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(PosInvoice.objects.count(), 0)
