@@ -6,6 +6,7 @@ import "./catalog.css";
 import "./stock.css";
 import "./customer.css";
 import "./pos.css";
+import "./branch-management.css";
 
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>

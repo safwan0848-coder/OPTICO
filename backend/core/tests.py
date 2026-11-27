@@ -200,6 +200,135 @@ class BranchStockVisibilityTests(APITestCase):
         )
 
 
+class BranchManagementApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch = Branch.objects.create(
+            code="OLD", name="Old Branch", invoice_prefix="OLD"
+        )
+        cls.staff = User.objects.create_user(
+            "branch.staff@optico.local",
+            "StaffA@12345",
+            full_name="Branch Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch,
+        )
+        cls.manager = User.objects.create_user(
+            "branch.manager@optico.local",
+            "ManagerA@12345",
+            full_name="Branch Manager",
+            role=ROLE_MANAGER,
+            branch=cls.branch,
+        )
+        cls.admin = User.objects.create_superuser(
+            "branch.admin@optico.local",
+            "Admin@12345",
+            full_name="Branch Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {response.data['access']}"
+        )
+
+    def test_super_admin_can_create_edit_and_reactivate_branch(self):
+        self.authenticate("branch.admin@optico.local", "Admin@12345")
+        created = self.client.post(
+            "/api/branches/",
+            {
+                "code": "  north-2 ",
+                "name": "North Optical",
+                "address": "12 Sample Road",
+                "phone": "+91 90000 00000",
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        branch_id = created.data["id"]
+        self.assertEqual(created.data["code"], "NORTH-2")
+        self.assertEqual(created.data["invoice_prefix"], "N")
+        self.assertEqual(created.data["suggested_invoice_prefix"], "N")
+
+        updated = self.client.patch(
+            f"/api/branches/{branch_id}/",
+            {"invoice_prefix": " n2 ", "address": "Updated address"},
+            format="json",
+        )
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
+        self.assertEqual(updated.data["invoice_prefix"], "N2")
+        self.assertEqual(updated.data["address"], "Updated address")
+
+        deactivated = self.client.patch(
+            f"/api/branches/{branch_id}/", {"is_active": False}, format="json"
+        )
+        self.assertEqual(deactivated.status_code, status.HTTP_200_OK)
+        self.assertFalse(deactivated.data["is_active"])
+        self.assertNotIn(
+            branch_id, [row["id"] for row in self.client.get("/api/branches/").data]
+        )
+        self.assertIn(
+            branch_id,
+            [
+                row["id"]
+                for row in self.client.get(
+                    "/api/branches/", {"include_inactive": "true"}
+                ).data
+            ],
+        )
+
+        reactivated = self.client.patch(
+            f"/api/branches/{branch_id}/", {"is_active": True}, format="json"
+        )
+        self.assertEqual(reactivated.status_code, status.HTTP_200_OK)
+        self.assertTrue(reactivated.data["is_active"])
+
+    def test_duplicate_code_and_invoice_prefix_are_rejected(self):
+        self.authenticate("branch.admin@optico.local", "Admin@12345")
+        duplicate_code = self.client.post(
+            "/api/branches/",
+            {"code": "old", "name": "Another Branch", "invoice_prefix": "X"},
+            format="json",
+        )
+        self.assertEqual(duplicate_code.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("code", duplicate_code.data)
+
+        duplicate_prefix = self.client.post(
+            "/api/branches/",
+            {"code": "NEW", "name": "New Branch", "invoice_prefix": "old"},
+            format="json",
+        )
+        self.assertEqual(duplicate_prefix.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("invoice_prefix", duplicate_prefix.data)
+
+    def test_manager_and_staff_cannot_write_branches(self):
+        payload = {"code": "NEW", "name": "New Branch", "invoice_prefix": "NEW"}
+        for email, password in (
+            ("branch.manager@optico.local", "ManagerA@12345"),
+            ("branch.staff@optico.local", "StaffA@12345"),
+        ):
+            with self.subTest(email=email):
+                self.authenticate(email, password)
+                self.assertEqual(
+                    self.client.post("/api/branches/", payload, format="json").status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+                self.assertEqual(
+                    self.client.patch(
+                        f"/api/branches/{self.branch.pk}/",
+                        {"is_active": False},
+                        format="json",
+                    ).status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+
+
 class ModelConstraintTests(TestCase):
     def test_one_stock_row_per_branch_and_product(self):
         branch = Branch.objects.create(code="A", name="Branch A")

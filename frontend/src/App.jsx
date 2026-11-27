@@ -15,6 +15,8 @@ import PosCheckoutPage from "./pages/PosCheckout";
 import StockPage from "./pages/Stock";
 import StockEntryPage from "./pages/StockEntry";
 import StockHistoryPage from "./pages/StockHistory";
+import BranchesPage from "./pages/Branches";
+import BranchFormPage from "./pages/BranchForm";
 
 function AuthenticatedRoute({ children, status }) {
   if (status === "checking") {
@@ -100,6 +102,18 @@ function AppRoutes() {
         <Route
           path="/stock/history"
           element={protect(<StockHistoryPage />)}
+        />
+        <Route
+          path="/settings/branches"
+          element={protect(<BranchesPage />)}
+        />
+        <Route
+          path="/settings/branches/new"
+          element={protect(<BranchFormPage />)}
+        />
+        <Route
+          path="/settings/branches/:id"
+          element={protect(<BranchFormPage />)}
         />
         <Route
           path="/catalog"

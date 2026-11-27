@@ -76,16 +76,44 @@ class MeView(APIView):
         return Response(UserSerializer(request.user).data)
 
 
-class BranchListView(generics.ListAPIView):
+class BranchListView(generics.ListCreateAPIView):
     serializer_class = BranchSerializer
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), IsSuperAdmin()]
+        return [IsAuthenticated()]
 
     def get_queryset(self):
         user = self.request.user
         queryset = Branch.objects.filter(is_active=True)
+        if user.can_view_all_branches and self.request.query_params.get(
+            "include_inactive"
+        ) == "true":
+            queryset = Branch.objects.all()
         if not user.can_view_all_branches:
             if not user.branch_id:
                 raise PermissionDenied("Your account has no branch assignment.")
             queryset = queryset.filter(pk=user.branch_id)
+        return queryset
+
+
+class BranchDetailView(generics.RetrieveUpdateAPIView):
+    serializer_class = BranchSerializer
+    queryset = Branch.objects.all()
+
+    def get_permissions(self):
+        if self.request.method in ("PUT", "PATCH"):
+            return [IsAuthenticated(), IsSuperAdmin()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = Branch.objects.all()
+        if not user.can_view_all_branches:
+            if not user.branch_id:
+                raise PermissionDenied("Your account has no branch assignment.")
+            queryset = queryset.filter(pk=user.branch_id, is_active=True)
         return queryset
 
 

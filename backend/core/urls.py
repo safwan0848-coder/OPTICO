@@ -7,6 +7,7 @@ urlpatterns = [
     path("auth/refresh/", views.RefreshView.as_view(), name="auth-refresh"),
     path("auth/me/", views.MeView.as_view(), name="auth-me"),
     path("branches/", views.BranchListView.as_view(), name="branch-list"),
+    path("branches/<int:pk>/", views.BranchDetailView.as_view(), name="branch-detail"),
     path("customers/", views.CustomerListView.as_view(), name="customer-list"),
     path(
         "customers/duplicate-check/",

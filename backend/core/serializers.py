@@ -239,7 +239,18 @@ def delete_product_image_if_unreferenced(name, except_product_id=None):
         logger.exception("Unable to delete superseded catalog image %s", name)
 
 
+class UppercaseTrimmedCharField(serializers.CharField):
+    def to_internal_value(self, data):
+        return super().to_internal_value(data).upper()
+
+
 class BranchSerializer(serializers.ModelSerializer):
+    code = UppercaseTrimmedCharField(max_length=16)
+    invoice_prefix = UppercaseTrimmedCharField(
+        max_length=8, required=False, allow_blank=True, default=""
+    )
+    suggested_invoice_prefix = serializers.SerializerMethodField()
+
     class Meta:
         model = Branch
         fields = [
@@ -250,9 +261,41 @@ class BranchSerializer(serializers.ModelSerializer):
             "address",
             "phone",
             "is_active",
+            "suggested_invoice_prefix",
         ]
-        read_only_fields = ["invoice_prefix"]
+        read_only_fields = ["suggested_invoice_prefix"]
 
+    def validate_code(self, value):
+        existing = Branch.objects.filter(code=value)
+        if self.instance:
+            existing = existing.exclude(pk=self.instance.pk)
+        if existing.exists():
+            raise serializers.ValidationError("A branch with this code already exists.")
+        return value
+
+    def validate_invoice_prefix(self, value):
+        existing = Branch.objects.filter(invoice_prefix=value)
+        if self.instance:
+            existing = existing.exclude(pk=self.instance.pk)
+        if value and existing.exists():
+            raise serializers.ValidationError(
+                "This invoice prefix is already assigned to another branch."
+            )
+        return value
+
+    def get_suggested_invoice_prefix(self, obj):
+        """Return the model's name-based prefix suggestion, including collision handling."""
+        initial = next(
+            (character.upper() for character in obj.name.strip() if character.isalnum()),
+            obj.code[:1],
+        )
+        candidate = initial
+        suffix = 2
+        branches = Branch.objects.exclude(pk=obj.pk)
+        while branches.filter(invoice_prefix=candidate).exists():
+            candidate = f"{initial}{suffix}"
+            suffix += 1
+        return candidate
 
 class ProductSerializer(serializers.ModelSerializer):
     barcode = serializers.CharField(

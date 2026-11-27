@@ -76,7 +76,13 @@ export default function AppShell({ children, contentClassName = "" }) {
             Billing &amp; POS
           </NavLink>
           <span className="app-nav-link app-nav-link-disabled">Reports</span>
-          <span className="app-nav-link app-nav-link-disabled">Settings</span>
+          {canWrite ? (
+            <NavLink to="/settings/branches" className={navClass}>
+              Settings
+            </NavLink>
+          ) : (
+            <span className="app-nav-link app-nav-link-disabled">Settings</span>
+          )}
         </nav>
 
         <div className="app-sidebar-footer">
@@ -116,6 +122,11 @@ export default function AppShell({ children, contentClassName = "" }) {
             <NavLink to="/pos" className={navClass}>
               Billing &amp; POS
             </NavLink>
+            {canWrite && (
+              <NavLink to="/settings/branches" className={navClass}>
+                Branches
+              </NavLink>
+            )}
             {canManageCustomers && (
               <NavLink to="/customers/new" className={navClass}>
                 Register customer
