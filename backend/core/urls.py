@@ -7,6 +7,17 @@ urlpatterns = [
     path("auth/refresh/", views.RefreshView.as_view(), name="auth-refresh"),
     path("auth/me/", views.MeView.as_view(), name="auth-me"),
     path("branches/", views.BranchListView.as_view(), name="branch-list"),
+    path("customers/", views.CustomerListView.as_view(), name="customer-list"),
+    path(
+        "customers/duplicate-check/",
+        views.CustomerDuplicateCheckView.as_view(),
+        name="customer-duplicate-check",
+    ),
+    path(
+        "customers/<int:pk>/",
+        views.CustomerDetailView.as_view(),
+        name="customer-detail",
+    ),
     path("stock/", views.StockListView.as_view(), name="stock-list"),
     path("stock/items/", views.StockItemLookupView.as_view(), name="stock-item-lookup"),
     path("stock/balance/", views.StockBalanceView.as_view(), name="stock-balance"),

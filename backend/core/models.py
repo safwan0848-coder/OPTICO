@@ -1,4 +1,4 @@
-"""Milestone 1 shared masters and branch stock."""
+"""Milestone 1 shared masters, customers and branch stock."""
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
 from django.db.models import Q
@@ -21,6 +21,19 @@ ENTRY_TYPE_CHOICES = [
     (ENTRY_OPENING, "Opening Stock"),
     (ENTRY_RECEIVED, "Stock Received"),
 ]
+
+
+def normalize_phone_number(value):
+    """Reduce a phone number to comparable digits for chain-wide lookup."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    digits = "".join(character for character in text if character.isdigit())
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    return digits
 
 
 def catalog_image_path(instance, filename):
@@ -283,3 +296,47 @@ class StockMovement(models.Model):
         if self.variant_id:
             return f"{self.product.name} · {self.variant.name} ({self.variant.sku})"
         return f"{self.product.name} ({self.product.sku})"
+
+
+class Customer(models.Model):
+    """One shared customer identity; visits and future orders carry their own branch."""
+
+    name = models.CharField(max_length=150)
+    phone = models.CharField(max_length=15, unique=True)
+    email = models.EmailField(blank=True, default="")
+    address = models.TextField(blank=True, default="")
+    originating_branch = models.ForeignKey(
+        Branch,
+        on_delete=models.PROTECT,
+        related_name="originated_customers",
+    )
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.PROTECT,
+        related_name="customers_created",
+    )
+    updated_by = models.ForeignKey(
+        User,
+        on_delete=models.PROTECT,
+        related_name="customers_updated",
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name", "id"]
+        indexes = [
+            models.Index(fields=["name"]),
+            models.Index(fields=["originating_branch", "created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.phone})"
+
+    def save(self, *args, **kwargs):
+        self.name = self.name.strip()
+        self.phone = normalize_phone_number(self.phone)
+        self.email = self.email.strip().lower()
+        self.address = self.address.strip()
+        super().save(*args, **kwargs)

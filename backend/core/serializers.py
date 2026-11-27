@@ -12,10 +12,14 @@ from rest_framework import serializers
 from rest_framework.exceptions import APIException
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
-from .branch_access import resolve_stock_branch_for_write
+from .branch_access import (
+    resolve_customer_origin_branch_for_write,
+    resolve_stock_branch_for_write,
+)
 from .models import (
     Branch,
     BranchStock,
+    Customer,
     ENTRY_OPENING,
     ENTRY_RECEIVED,
     ENTRY_TYPE_CHOICES,
@@ -24,6 +28,7 @@ from .models import (
     ProductVariant,
     StockMovement,
     User,
+    normalize_phone_number,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,6 +40,12 @@ class StockConflict(APIException):
     status_code = 409
     default_detail = "This retry identifier was already used for different details."
     default_code = "idempotency_conflict"
+
+
+class DuplicateCustomer(APIException):
+    status_code = 409
+    default_detail = "A customer with this phone number already exists."
+    default_code = "duplicate_customer"
 
 
 class PositiveWholeNumberField(serializers.IntegerField):
@@ -854,6 +865,133 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_role_label(self, obj):
         return obj.get_role_display()
+
+
+def customer_match_summary(customer):
+    return {
+        "id": customer.pk,
+        "name": customer.name,
+        "phone": customer.phone,
+        "originating_branch": customer.originating_branch.code,
+    }
+
+
+class CustomerSerializer(serializers.ModelSerializer):
+    originating_branch = BranchSerializer(read_only=True)
+    originating_branch_code = serializers.CharField(
+        source="originating_branch.code", read_only=True
+    )
+    branch = serializers.CharField(
+        write_only=True, required=False, allow_blank=True
+    )
+    created_by = serializers.CharField(source="created_by.email", read_only=True)
+    updated_by = serializers.CharField(source="updated_by.email", read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = Customer
+        fields = [
+            "id",
+            "name",
+            "phone",
+            "email",
+            "address",
+            "originating_branch",
+            "originating_branch_code",
+            "branch",
+            "is_active",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_name(self, value):
+        text = str(value or "").strip()
+        if len(text) < 2:
+            raise serializers.ValidationError("Enter at least two characters.")
+        return text
+
+    def validate_phone(self, value):
+        digits = normalize_phone_number(value)
+        if not 8 <= len(digits) <= 15:
+            raise serializers.ValidationError(
+                "Enter a phone number with 8 to 15 digits."
+            )
+        return digits
+
+    def validate_email(self, value):
+        return str(value or "").strip().lower()
+
+    def validate_address(self, value):
+        return str(value or "").strip()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        attrs["originating_branch"] = resolve_customer_origin_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        attrs.pop("branch", None)
+
+        phone = attrs.get("phone")
+        if phone is not None:
+            matches = Customer.objects.filter(phone=phone)
+            if self.instance is not None:
+                matches = matches.exclude(pk=self.instance.pk)
+            duplicate = matches.select_related("originating_branch").first()
+            if duplicate is not None:
+                raise DuplicateCustomer(
+                    {
+                        "detail": "A customer with this phone number already exists.",
+                        "match": customer_match_summary(duplicate),
+                    }
+                )
+        return attrs
+
+    def create(self, validated_data):
+        actor = self.context["request"].user
+        validated_data["created_by"] = actor
+        validated_data["updated_by"] = actor
+        try:
+            return super().create(validated_data)
+        except IntegrityError as exc:
+            duplicate = Customer.objects.filter(
+                phone=validated_data["phone"]
+            ).select_related("originating_branch").first()
+            detail = {
+                "detail": "A customer with this phone number already exists."
+            }
+            if duplicate is not None:
+                detail["match"] = customer_match_summary(duplicate)
+            raise DuplicateCustomer(detail) from exc
+
+    def update(self, instance, validated_data):
+        # The originating branch is immutable after registration.
+        validated_data.pop("originating_branch", None)
+        validated_data["updated_by"] = self.context["request"].user
+        try:
+            return super().update(instance, validated_data)
+        except IntegrityError as exc:
+            duplicate = Customer.objects.filter(
+                phone=validated_data["phone"]
+            ).exclude(pk=instance.pk).select_related("originating_branch").first()
+            detail = {
+                "detail": "A customer with this phone number already exists."
+            }
+            if duplicate is not None:
+                detail["match"] = customer_match_summary(duplicate)
+            raise DuplicateCustomer(detail) from exc
+
+
+class CustomerDuplicateCheckSerializer(serializers.Serializer):
+    name = serializers.CharField(required=False, allow_blank=True)
+    phone = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_phone(self, value):
+        digits = normalize_phone_number(value)
+        return digits
 
 
 class StockSerializer(serializers.ModelSerializer):

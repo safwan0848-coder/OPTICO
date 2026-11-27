@@ -17,6 +17,7 @@ from rest_framework.test import APITestCase
 from .models import (
     Branch,
     BranchStock,
+    Customer,
     Product,
     ProductImage,
     ProductVariant,
@@ -1585,3 +1586,251 @@ class StockEntryApiTests(APITestCase):
             ).count(),
             2,
         )
+
+
+class CustomerDirectoryApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="CUSA", name="Customer QA A")
+        cls.branch_b = Branch.objects.create(code="CUSB", name="Customer QA B")
+        cls.staff_a = User.objects.create_user(
+            "customer.staff.a@optico.local",
+            "StaffA@12345",
+            full_name="Customer Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.staff_b = User.objects.create_user(
+            "customer.staff.b@optico.local",
+            "StaffB@12345",
+            full_name="Customer Staff B",
+            role=ROLE_STAFF,
+            branch=cls.branch_b,
+        )
+        cls.manager_a = User.objects.create_user(
+            "customer.manager.a@optico.local",
+            "ManagerA@12345",
+            full_name="Customer Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "customer.admin@optico.local",
+            "Admin@12345",
+            full_name="Customer Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.unassigned = User.objects.create_user(
+            "customer.unassigned@optico.local",
+            "Unassigned@12345",
+            full_name="Unassigned Staff",
+            role=ROLE_STAFF,
+        )
+        cls.existing = Customer.objects.create(
+            name="Riya Sharma",
+            phone="9876543210",
+            email="riya@example.com",
+            address="12 Test Street",
+            originating_branch=cls.branch_b,
+            created_by=cls.staff_b,
+            updated_by=cls.staff_b,
+        )
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    def test_customer_read_requires_authentication(self):
+        response = self.client.get("/api/customers/")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_shared_customer_search_by_name_and_normalized_phone(self):
+        self.authenticate(self.staff_a)
+        by_name = self.client.get("/api/customers/", {"q": "riya"})
+        self.assertEqual(by_name.status_code, status.HTTP_200_OK, by_name.data)
+        self.assertEqual([row["id"] for row in by_name.data], [self.existing.pk])
+        self.assertEqual(by_name.data[0]["originating_branch"]["code"], "CUSB")
+
+        by_phone = self.client.get("/api/customers/", {"q": "98 765-43210"})
+        self.assertEqual(by_phone.status_code, status.HTTP_200_OK, by_phone.data)
+        self.assertEqual([row["id"] for row in by_phone.data], [self.existing.pk])
+
+    def test_staff_registration_normalizes_phone_and_rejects_branch_override(self):
+        self.authenticate(self.staff_a)
+        override = self.client.post(
+            "/api/customers/",
+            {
+                "name": "Amit Patel",
+                "phone": "+91 98765 12345",
+                "branch": "CUSB",
+            },
+            format="json",
+        )
+        self.assertEqual(override.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(Customer.objects.filter(name="Amit Patel").exists())
+
+        response = self.client.post(
+            "/api/customers/",
+            {
+                "name": "Amit Patel",
+                "phone": "+91 98765 12345",
+                "email": "AMIT@Example.COM",
+                "address": " 8 Sample Road ",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        customer = Customer.objects.get(pk=response.data["id"])
+        self.assertEqual(customer.phone, "9876512345")
+        self.assertEqual(customer.email, "amit@example.com")
+        self.assertEqual(customer.address, "8 Sample Road")
+        self.assertEqual(customer.originating_branch, self.branch_a)
+        self.assertEqual(customer.created_by, self.staff_a)
+        self.assertEqual(customer.updated_by, self.staff_a)
+
+    def test_manager_and_super_admin_origin_permissions(self):
+        self.authenticate(self.manager_a)
+        manager_response = self.client.post(
+            "/api/customers/",
+            {
+                "name": "Meera Nair",
+                "phone": "9876512346",
+                "email": "meera@example.com",
+            },
+            format="json",
+        )
+        self.assertEqual(
+            manager_response.status_code, status.HTTP_201_CREATED, manager_response.data
+        )
+        self.assertEqual(
+            Customer.objects.get(pk=manager_response.data["id"]).originating_branch,
+            self.branch_a,
+        )
+
+        self.authenticate(self.admin)
+        missing_branch = self.client.post(
+            "/api/customers/",
+            {"name": "Head Office Lead", "phone": "9876512347"},
+            format="json",
+        )
+        self.assertEqual(missing_branch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("branch", missing_branch.data)
+
+        explicit_branch = self.client.post(
+            "/api/customers/",
+            {
+                "name": "Head Office Lead",
+                "phone": "9876512347",
+                "branch": "CUSB",
+            },
+            format="json",
+        )
+        self.assertEqual(
+            explicit_branch.status_code, status.HTTP_201_CREATED, explicit_branch.data
+        )
+        self.assertEqual(
+            Customer.objects.get(pk=explicit_branch.data["id"]).originating_branch,
+            self.branch_b,
+        )
+
+    def test_unassigned_staff_cannot_register_customer(self):
+        self.authenticate(self.unassigned)
+        response = self.client.post(
+            "/api/customers/",
+            {"name": "Blocked User", "phone": "9876512399", "branch": "CUSA"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(Customer.objects.filter(phone="9876512399").exists())
+
+    def test_duplicate_phone_is_rejected_across_branches(self):
+        self.authenticate(self.staff_a)
+        before = Customer.objects.count()
+        response = self.client.post(
+            "/api/customers/",
+            {
+                "name": "Different Name",
+                "phone": "+91-98765-43210",
+                "branch": "CUSA",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.data)
+        self.assertEqual(str(response.data["match"]["id"]), str(self.existing.pk))
+        self.assertEqual(Customer.objects.count(), before)
+
+    def test_invalid_customer_fields_are_rejected_without_writes(self):
+        self.authenticate(self.staff_a)
+        before = Customer.objects.count()
+        invalid_payloads = [
+            {"name": "   ", "phone": "9876512400", "branch": "CUSA"},
+            {"name": "A", "phone": "9876512401", "branch": "CUSA"},
+            {"name": "Letters Phone", "phone": "abc-def", "branch": "CUSA"},
+            {
+                "name": "Bad Email",
+                "phone": "9876512402",
+                "email": "not-an-email",
+                "branch": "CUSA",
+            },
+        ]
+        for payload in invalid_payloads:
+            response = self.client.post("/api/customers/", payload, format="json")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertEqual(Customer.objects.count(), before)
+
+    def test_edit_keeps_originating_branch_and_updates_actor(self):
+        self.authenticate(self.staff_a)
+        response = self.client.patch(
+            f"/api/customers/{self.existing.pk}/",
+            {
+                "name": "Riya Sharma-Kapoor",
+                "email": "riya.kapoor@example.com",
+                "address": "34 New Road",
+                "phone": "+91 98765 43210",
+                "branch": "CUSA",
+                "originating_branch": self.branch_a.pk,
+                "is_active": False,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.existing.refresh_from_db()
+        self.assertEqual(self.existing.name, "Riya Sharma-Kapoor")
+        self.assertEqual(self.existing.email, "riya.kapoor@example.com")
+        self.assertEqual(self.existing.address, "34 New Road")
+        self.assertEqual(self.existing.phone, "9876543210")
+        self.assertEqual(self.existing.originating_branch, self.branch_b)
+        self.assertEqual(self.existing.updated_by, self.staff_a)
+        self.assertTrue(self.existing.is_active)
+
+    def test_duplicate_check_reports_exact_and_possible_matches(self):
+        self.authenticate(self.staff_b)
+        exact = self.client.get(
+            "/api/customers/duplicate-check/", {"phone": "+91 98765 43210"}
+        )
+        self.assertEqual(exact.status_code, status.HTTP_200_OK, exact.data)
+        self.assertTrue(exact.data["requires_review"])
+        self.assertEqual(exact.data["exact_matches"][0]["id"], self.existing.pk)
+
+        possible = self.client.post(
+            "/api/customers/duplicate-check/",
+            {"name": "Riya"},
+            format="json",
+        )
+        self.assertEqual(possible.status_code, status.HTTP_200_OK, possible.data)
+        self.assertTrue(possible.data["requires_review"])
+        self.assertEqual(possible.data["possible_matches"][0]["id"], self.existing.pk)
+
+    def test_customer_detail_exposes_only_supported_profile_data(self):
+        self.authenticate(self.staff_a)
+        response = self.client.get(f"/api/customers/{self.existing.pk}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(
+            response.data["name"],
+            "Riya Sharma",
+        )
+        self.assertEqual(response.data["phone"], "9876543210")
+        self.assertEqual(response.data["email"], "riya@example.com")
+        self.assertEqual(response.data["address"], "12 Test Street")
+        self.assertEqual(response.data["originating_branch"]["code"], "CUSB")
+        for unsupported in ("prescriptions", "invoices", "payments", "balances"):
+            self.assertNotIn(unsupported, response.data)

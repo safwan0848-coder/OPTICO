@@ -1,6 +1,9 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { getToken } from "./auth";
 import CatalogPage from "./pages/Catalog";
+import CustomerDetailsPage from "./pages/CustomerDetails";
+import CustomerFormPage from "./pages/CustomerForm";
+import CustomersPage from "./pages/Customers";
 import LoginPage from "./pages/Login";
 import ProductFormPage from "./pages/ProductForm";
 import ProductDetailsPage from "./pages/ProductDetails";
@@ -76,6 +79,38 @@ export default function App() {
           element={
             <ProtectedRoute>
               <ProductFormPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customers"
+          element={
+            <ProtectedRoute>
+              <CustomersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customers/new"
+          element={
+            <ProtectedRoute>
+              <CustomerFormPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customers/:id"
+          element={
+            <ProtectedRoute>
+              <CustomerDetailsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customers/:id/edit"
+          element={
+            <ProtectedRoute>
+              <CustomerFormPage />
             </ProtectedRoute>
           }
         />

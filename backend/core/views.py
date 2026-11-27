@@ -16,15 +16,20 @@ from .branch_access import (
 from .models import (
     Branch,
     BranchStock,
+    Customer,
     ENTRY_TYPE_CHOICES,
     Product,
     ProductVariant,
     StockMovement,
+    normalize_phone_number,
 )
-from .permissions import CanPostStockEntry, IsSuperAdmin
+from .permissions import CanManageCustomers, CanPostStockEntry, IsSuperAdmin
 from .serializers import (
     BranchSerializer,
+    CustomerDuplicateCheckSerializer,
+    CustomerSerializer,
     PositiveWholeNumberField,
+    customer_match_summary,
     ProductVariantSerializer,
     ProductSerializer,
     OpticoTokenObtainPairSerializer,
@@ -63,6 +68,99 @@ class BranchListView(generics.ListAPIView):
                 raise PermissionDenied("Your account has no branch assignment.")
             queryset = queryset.filter(pk=user.branch_id)
         return queryset
+
+
+def customer_queryset():
+    return Customer.objects.select_related(
+        "originating_branch", "created_by", "updated_by"
+    )
+
+
+def filter_customers(queryset, params):
+    query = (params.get("q") or "").strip()
+    if not query:
+        return queryset
+    condition = Q(name__icontains=query)
+    digits = normalize_phone_number(query)
+    if digits:
+        condition |= Q(phone__icontains=digits)
+    return queryset.filter(condition)
+
+
+class CustomerListView(generics.ListCreateAPIView):
+    serializer_class = CustomerSerializer
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanManageCustomers()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        return filter_customers(
+            customer_queryset(), self.request.query_params
+        ).order_by("name", "id")
+
+    def perform_create(self, serializer):
+        serializer.save()
+
+
+class CustomerDetailView(generics.RetrieveUpdateAPIView):
+    serializer_class = CustomerSerializer
+
+    def get_queryset(self):
+        return customer_queryset()
+
+    def get_permissions(self):
+        if self.request.method in ("PUT", "PATCH"):
+            return [IsAuthenticated(), CanManageCustomers()]
+        return [IsAuthenticated()]
+
+
+class CustomerDuplicateCheckView(APIView):
+    """Return exact and ambiguous matches before registering a customer."""
+
+    def post(self, request):
+        serializer = CustomerDuplicateCheckSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        name = (serializer.validated_data.get("name") or "").strip()
+        phone = serializer.validated_data.get("phone") or ""
+        return Response(self._matches(name, phone))
+
+    def get(self, request):
+        serializer = CustomerDuplicateCheckSerializer(data=request.query_params)
+        serializer.is_valid(raise_exception=True)
+        name = (serializer.validated_data.get("name") or "").strip()
+        phone = serializer.validated_data.get("phone") or ""
+        return Response(self._matches(name, phone))
+
+    def _matches(self, name, phone):
+        exact = []
+        if phone:
+            exact = [
+                customer_match_summary(customer)
+                for customer in customer_queryset().filter(phone=phone)
+            ]
+
+        possible = []
+        if name:
+            possible = list(
+                customer_queryset().filter(name__icontains=name)[:10]
+            )
+        elif phone and len(phone) >= 4:
+            possible = list(
+                customer_queryset().filter(phone__endswith=phone[-4:])[:10]
+            )
+        exact_ids = {item["id"] for item in exact}
+        possible_matches = [
+            customer_match_summary(customer)
+            for customer in possible
+            if customer.pk not in exact_ids
+        ]
+        return {
+            "exact_matches": exact,
+            "possible_matches": possible_matches,
+            "requires_review": bool(exact or possible_matches),
+        }
 
 
 class StockListView(generics.ListAPIView):

@@ -4,6 +4,7 @@ from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from .models import (
     Branch,
     BranchStock,
+    Customer,
     Product,
     ProductImage,
     ProductVariant,
@@ -43,6 +44,21 @@ class UserAdmin(DjangoUserAdmin):
     list_filter = ("role", "is_active", "branch")
     search_fields = ("email", "full_name")
     ordering = ("email",)
+
+
+@admin.register(Customer)
+class CustomerAdmin(admin.ModelAdmin):
+    list_display = (
+        "name",
+        "phone",
+        "email",
+        "originating_branch",
+        "created_at",
+        "is_active",
+    )
+    search_fields = ("name", "phone", "email")
+    list_filter = ("originating_branch", "is_active")
+    readonly_fields = ("created_at", "updated_at", "created_by", "updated_by")
 
 
 @admin.register(Product)

@@ -1,5 +1,6 @@
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { clearSession, getStoredUser } from "../auth";
+import { getCustomerCapabilities } from "../customerHelpers";
 
 function navClass({ isActive }) {
   return isActive ? "app-nav-link app-nav-link-active" : "app-nav-link";
@@ -11,6 +12,7 @@ export default function AppShell({ children }) {
   const canWrite = user?.role === "super_admin" || user?.is_superuser;
   const canPostStock =
     canWrite || (user?.role === "manager" && Boolean(user?.branch));
+  const { canManageCustomers } = getCustomerCapabilities(user);
   const branchLabel = user?.branch
     ? `${user.branch.code} · ${user.branch.name}`
     : "All branches";
@@ -59,7 +61,14 @@ export default function AppShell({ children }) {
           <span className="app-nav-link app-nav-link-disabled">Bulk import</span>
 
           <p className="app-nav-heading">Customers &amp; prescriptions</p>
-          <span className="app-nav-link app-nav-link-disabled">Customer directory</span>
+          <NavLink to="/customers" end className={navClass}>
+            Customer directory
+          </NavLink>
+          {canManageCustomers && (
+            <NavLink to="/customers/new" className={navClass}>
+              Register customer
+            </NavLink>
+          )}
 
           <p className="app-nav-heading">Operations</p>
           <span className="app-nav-link app-nav-link-disabled">Orders</span>
@@ -99,6 +108,14 @@ export default function AppShell({ children }) {
             <NavLink to="/stock/history" className={navClass}>
               Stock history
             </NavLink>
+            <NavLink to="/customers" end className={navClass}>
+              Customers
+            </NavLink>
+            {canManageCustomers && (
+              <NavLink to="/customers/new" className={navClass}>
+                Register customer
+              </NavLink>
+            )}
           </nav>
 
           <div className="app-topbar-right">

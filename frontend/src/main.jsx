@@ -4,6 +4,7 @@ import App from "./App";
 import "./styles.css";
 import "./catalog.css";
 import "./stock.css";
+import "./customer.css";
 
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>
