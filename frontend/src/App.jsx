@@ -9,6 +9,7 @@ import PrescriptionDetailsPage from "./pages/PrescriptionDetails";
 import PrescriptionFormPage from "./pages/PrescriptionForm";
 import ProductFormPage from "./pages/ProductForm";
 import ProductDetailsPage from "./pages/ProductDetails";
+import PosCheckoutPage from "./pages/PosCheckout";
 import StockPage from "./pages/Stock";
 import StockEntryPage from "./pages/StockEntry";
 import StockHistoryPage from "./pages/StockHistory";
@@ -27,6 +28,14 @@ export default function App() {
         <Route
           path="/login"
           element={getToken() ? <Navigate to="/stock" replace /> : <LoginPage />}
+        />
+        <Route
+          path="/pos"
+          element={
+            <ProtectedRoute>
+              <PosCheckoutPage />
+            </ProtectedRoute>
+          }
         />
         <Route
           path="/stock"

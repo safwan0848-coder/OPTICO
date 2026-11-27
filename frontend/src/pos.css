@@ -1,0 +1,71 @@
+@tailwind utilities;
+
+/*
+ * Stitch POS base styles, scoped to the checkout page so the existing app is
+ * unaffected. Source: @layer base from the four approved HTML exports.
+ */
+.pos-page,
+.pos-page * {
+  box-sizing: border-box;
+}
+
+/* Reuse the shared AppShell navigation while letting the POS page fill the content area. */
+.app-content.app-content-pos {
+  padding: 0;
+}
+
+.pos-page {
+  margin: 0;
+  padding: 0;
+  overscroll-behavior: none;
+  background: #f8f9ff;
+  color: #0b1c30;
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.pos-page main > :first-child {
+  margin-top: 0 !important;
+}
+
+.pos-page main > :last-child {
+  margin-bottom: 0 !important;
+}
+
+/* Exact mapping of the Stitch global `::-webkit-scrollbar{display:none}`. */
+.pos-page *::-webkit-scrollbar {
+  display: none;
+}
+
+/* Mapping for the Stitch `scrollbar-none` utility (not in Tailwind core). */
+.pos-page .scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.pos-page .scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/*
+ * The Stitch exports load Material Symbols Outlined from Google Fonts. The
+ * font-family/feature settings below are the exact CSS required for ligatures.
+ */
+.pos-page .material-symbols-outlined {
+  font-family: "Material Symbols Outlined";
+  font-weight: normal;
+  font-style: normal;
+  font-size: 24px;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  -webkit-font-feature-settings: "liga";
+  -webkit-font-smoothing: antialiased;
+}
+
+.pos-page button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}

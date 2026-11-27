@@ -2171,3 +2171,235 @@ class PrescriptionHistoryApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.assertFalse(response.data["can_view_prescriptions"])
         self.assertFalse(response.data["can_record_prescriptions"])
+
+
+class PosCheckoutQuoteApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="POQA", name="POS QA A")
+        cls.branch_b = Branch.objects.create(code="POQB", name="POS QA B")
+        cls.staff_a = User.objects.create_user(
+            "pos.staff.a@optico.local",
+            "PosStaffA@12345",
+            full_name="POS Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.staff_b = User.objects.create_user(
+            "pos.staff.b@optico.local",
+            "PosStaffB@12345",
+            full_name="POS Staff B",
+            role=ROLE_STAFF,
+            branch=cls.branch_b,
+        )
+        cls.unassigned = User.objects.create_user(
+            "pos.unassigned@optico.local",
+            "PosUnassigned@12345",
+            full_name="POS Unassigned",
+            role=ROLE_STAFF,
+        )
+        cls.admin = User.objects.create_superuser(
+            "pos.admin@optico.local",
+            "PosAdmin@12345",
+            full_name="POS Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+        cls.simple = Product.objects.create(
+            sku="POS-SIMPLE-001",
+            barcode="POSBAR1001",
+            name="POS Simple Frame",
+            category="Frames",
+            sell_price=Decimal("1250.00"),
+            gst_rate=Decimal("12.00"),
+        )
+        cls.varied = Product.objects.create(
+            sku="POS-VARIED-001",
+            barcode="POSPARENT001",
+            name="POS Varied Frame",
+            category="Frames",
+            sell_price=Decimal("900.00"),
+            gst_rate=Decimal("12.00"),
+        )
+        cls.black = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Black",
+            sku="POS-VARIED-BLK",
+            barcode="POSVARBLK001",
+            attributes={"color": "black"},
+            sell_price=Decimal("1500.00"),
+            gst_rate=Decimal("12.00"),
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.simple,
+            quantity_on_hand=5,
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_b,
+            product=cls.simple,
+            quantity_on_hand=1,
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.varied,
+            variant=cls.black,
+            quantity_on_hand=2,
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.varied,
+            variant=None,
+            quantity_on_hand=9,
+        )
+        cls.customer_b = Customer.objects.create(
+            name="Shared POS Customer",
+            phone="9000000001",
+            originating_branch=cls.branch_b,
+            created_by=cls.staff_b,
+            updated_by=cls.staff_b,
+        )
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    def quote_payload(self, **overrides):
+        payload = {
+            "lines": [{"product": self.simple.pk, "quantity": 1}],
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_quote(self, payload):
+        return self.client.post("/api/pos/quote/", payload, format="json")
+
+    def test_quote_requires_authentication(self):
+        response = self.post_quote(self.quote_payload())
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_customer_lookup_is_shared_and_branch_independent(self):
+        self.authenticate(self.staff_a)
+        response = self.client.get("/api/customers/", {"q": "Shared POS Customer"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(
+            [row["id"] for row in response.data], [self.customer_b.pk]
+        )
+        self.assertEqual(response.data[0]["originating_branch"]["code"], "POQB")
+
+        quote = self.post_quote(
+            self.quote_payload(customer=self.customer_b.pk)
+        )
+        self.assertEqual(quote.status_code, status.HTTP_200_OK, quote.data)
+        self.assertEqual(quote.data["branch"]["code"], "POQA")
+        self.assertEqual(quote.data["customer"]["id"], self.customer_b.pk)
+
+    def test_barcode_lookup_is_scoped_to_selling_branch(self):
+        self.authenticate(self.staff_a)
+        response = self.client.get(
+            "/api/stock/items/", {"q": "POSBAR1001", "branch": "POQA"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(len(response.data["products"]), 1)
+        self.assertEqual(response.data["products"][0]["sku"], "POS-SIMPLE-001")
+        self.assertEqual(response.data["products"][0]["stock_on_hand"], 5)
+
+        self.authenticate(self.staff_b)
+        other = self.client.get("/api/stock/items/", {"q": "POSBAR1001"})
+        self.assertEqual(other.status_code, status.HTTP_200_OK, other.data)
+        self.assertEqual(other.data["products"][0]["stock_on_hand"], 1)
+
+    def test_quote_uses_server_price_and_leaves_payable_pending(self):
+        self.authenticate(self.staff_a)
+        before = BranchStock.objects.get(
+            branch=self.branch_a, product=self.simple, variant=None
+        ).quantity_on_hand
+        response = self.post_quote(
+            self.quote_payload(
+                customer=self.customer_b.pk,
+                lines=[{"product": self.simple.pk, "quantity": 2}],
+            )
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        line = response.data["lines"][0]
+        self.assertEqual(line["unit_price"], "1250.00")
+        self.assertEqual(line["price_source"], "product")
+        self.assertEqual(line["line_subtotal"], "2500.00")
+        self.assertEqual(response.data["subtotal"], "2500.00")
+        self.assertEqual(response.data["status"], "ready_for_review")
+        self.assertIsNone(response.data["final_payable"])
+        self.assertEqual(
+            response.data["final_payable_status"], "pending_business_rules"
+        )
+        self.assertEqual(
+            {rule["code"] for rule in response.data["unresolved_rules"]},
+            {"gst_price_basis", "rounding_rule"},
+        )
+        after = BranchStock.objects.get(
+            branch=self.branch_a, product=self.simple, variant=None
+        ).quantity_on_hand
+        self.assertEqual(before, after)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_quote_rejects_quantity_over_selling_branch_stock(self):
+        self.authenticate(self.staff_a)
+        response = self.post_quote(
+            self.quote_payload(
+                lines=[{"product": self.simple.pk, "quantity": 6}]
+            )
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["status"], "blocked")
+        self.assertTrue(response.data["blocking_issues"])
+        self.assertIn("Only 5 available at POQA", response.data["blocking_issues"][0]["message"])
+        self.assertFalse(response.data["lines"][0]["sufficient"])
+
+    def test_quote_requires_exact_variant_and_ignores_legacy_product_stock(self):
+        self.authenticate(self.staff_a)
+        missing_variant = self.post_quote(
+            self.quote_payload(
+                lines=[{"product": self.varied.pk, "quantity": 1}]
+            )
+        )
+        self.assertEqual(missing_variant.status_code, status.HTTP_200_OK, missing_variant.data)
+        self.assertEqual(missing_variant.data["status"], "blocked")
+        self.assertEqual(missing_variant.data["lines"][0]["available_quantity"], 0)
+        self.assertIn(
+            "Select the exact variant",
+            missing_variant.data["lines"][0]["issues"][0],
+        )
+
+        exact = self.post_quote(
+            self.quote_payload(
+                lines=[
+                    {
+                        "product": self.varied.pk,
+                        "variant": self.black.pk,
+                        "quantity": 1,
+                    }
+                ]
+            )
+        )
+        self.assertEqual(exact.status_code, status.HTTP_200_OK, exact.data)
+        line = exact.data["lines"][0]
+        self.assertEqual(line["available_quantity"], 2)
+        self.assertTrue(line["sufficient"])
+        self.assertEqual(line["unit_price"], "1500.00")
+        self.assertEqual(line["price_source"], "variant")
+
+    def test_branch_override_and_super_admin_branch_requirement_are_enforced(self):
+        self.authenticate(self.staff_a)
+        override = self.post_quote(self.quote_payload(branch="POQB"))
+        self.assertEqual(override.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.unassigned)
+        unassigned = self.post_quote(self.quote_payload())
+        self.assertEqual(unassigned.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.admin)
+        missing_branch = self.post_quote(self.quote_payload())
+        self.assertEqual(missing_branch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("branch", missing_branch.data)
+
+        explicit = self.post_quote(self.quote_payload(branch="POQB"))
+        self.assertEqual(explicit.status_code, status.HTTP_200_OK, explicit.data)
+        self.assertEqual(explicit.data["branch"]["code"], "POQB")

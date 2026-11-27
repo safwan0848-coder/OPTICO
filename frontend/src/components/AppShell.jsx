@@ -6,7 +6,7 @@ function navClass({ isActive }) {
   return isActive ? "app-nav-link app-nav-link-active" : "app-nav-link";
 }
 
-export default function AppShell({ children }) {
+export default function AppShell({ children, contentClassName = "" }) {
   const navigate = useNavigate();
   const user = getStoredUser();
   const canWrite = user?.role === "super_admin" || user?.is_superuser;
@@ -72,7 +72,9 @@ export default function AppShell({ children }) {
 
           <p className="app-nav-heading">Operations</p>
           <span className="app-nav-link app-nav-link-disabled">Orders</span>
-          <span className="app-nav-link app-nav-link-disabled">Billing &amp; POS</span>
+          <NavLink to="/pos" className={navClass}>
+            Billing &amp; POS
+          </NavLink>
           <span className="app-nav-link app-nav-link-disabled">Reports</span>
           <span className="app-nav-link app-nav-link-disabled">Settings</span>
         </nav>
@@ -111,6 +113,9 @@ export default function AppShell({ children }) {
             <NavLink to="/customers" end className={navClass}>
               Customers
             </NavLink>
+            <NavLink to="/pos" className={navClass}>
+              Billing &amp; POS
+            </NavLink>
             {canManageCustomers && (
               <NavLink to="/customers/new" className={navClass}>
                 Register customer
@@ -135,7 +140,7 @@ export default function AppShell({ children }) {
           </div>
         </header>
 
-        <main className="app-content">{children}</main>
+        <main className={`app-content ${contentClassName}`.trim()}>{children}</main>
       </div>
     </div>
   );

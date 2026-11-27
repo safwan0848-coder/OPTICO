@@ -1,0 +1,1422 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import api from "../api";
+import { getStoredUser } from "../auth";
+import AppShell from "../components/AppShell";
+import {
+  getCustomerCapabilities,
+  handleUnauthorized,
+  isValidPhoneInput,
+  mapCustomerFieldErrors,
+  normalizePhone,
+} from "../customerHelpers";
+import {
+  buildQuotePayload,
+  cartKey,
+  formatCurrency,
+  parseApiError,
+  phoneForLookup,
+  rankStockProducts,
+  sellableItems,
+} from "../posHelpers";
+
+const EMPTY_REGISTER = { name: "", phone: "", email: "", address: "", branch: "" };
+const EMPTY_DUPLICATES = { checked: false, exact: [], possible: [], acknowledged: false };
+
+function initials(name) {
+  return String(name || "?")
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0].toUpperCase())
+    .join("");
+}
+
+export default function PosCheckoutPage() {
+  const navigate = useNavigate();
+  const user = useMemo(() => getStoredUser(), []);
+  const capabilities = getCustomerCapabilities(user);
+  const isSuperAdmin = Boolean(capabilities.isSuperAdmin || user?.is_superuser);
+  const assignedBranchCode = user?.branch?.code || "";
+
+  const [branches, setBranches] = useState([]);
+  const [branchCode, setBranchCode] = useState(assignedBranchCode);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState([]);
+  const [searching, setSearching] = useState(false);
+  const [searchMessage, setSearchMessage] = useState(
+    "Scan a barcode or search by SKU to begin.",
+  );
+  const [searchError, setSearchError] = useState("");
+  const [selectedVariants, setSelectedVariants] = useState({});
+  const [cart, setCart] = useState({});
+  const [notice, setNotice] = useState("");
+
+  const [customerOpen, setCustomerOpen] = useState(false);
+  const [customerMode, setCustomerMode] = useState("search");
+  const [customer, setCustomer] = useState(null);
+  const [customerQuery, setCustomerQuery] = useState("");
+  const [customers, setCustomers] = useState([]);
+  const [customerLoading, setCustomerLoading] = useState(false);
+  const [customerError, setCustomerError] = useState("");
+  const [registerForm, setRegisterForm] = useState(EMPTY_REGISTER);
+  const [registerErrors, setRegisterErrors] = useState({});
+  const [registerError, setRegisterError] = useState("");
+  const [duplicates, setDuplicates] = useState(EMPTY_DUPLICATES);
+  const [registering, setRegistering] = useState(false);
+
+  const [quote, setQuote] = useState(null);
+  const [quoteKey, setQuoteKey] = useState("");
+  const [quoting, setQuoting] = useState(false);
+  const [quoteError, setQuoteError] = useState("");
+
+  const scanRef = useRef(null);
+  const sellingBranchCode = isSuperAdmin ? branchCode : assignedBranchCode;
+  const branchReady = Boolean(sellingBranchCode);
+
+  function fail(err, fallback, setter) {
+    if (handleUnauthorized(err, navigate)) return;
+    setter(parseApiError(err, fallback));
+  }
+
+  const loadCustomers = useCallback(
+    async (value = "") => {
+      if (!customerOpen || customerMode !== "search") return;
+      try {
+        setCustomerLoading(true);
+        const { data } = await api.get("/customers/", {
+          params: value.trim() ? { q: value.trim() } : {},
+        });
+        setCustomers((data || []).slice(0, 20));
+        setCustomerError("");
+      } catch (err) {
+        fail(err, "Customer lookup failed.", setCustomerError);
+      } finally {
+        setCustomerLoading(false);
+      }
+    },
+    [customerMode, customerOpen, navigate],
+  );
+
+  useEffect(() => {
+    if (!isSuperAdmin) return undefined;
+    let active = true;
+    api
+      .get("/branches/")
+      .then(({ data }) => {
+        if (active) setBranches(data || []);
+      })
+      .catch((err) => fail(err, "Could not load branches.", setSearchError));
+    return () => {
+      active = false;
+    };
+  }, [isSuperAdmin, navigate]);
+
+  useEffect(() => {
+    if (!customerOpen || customerMode !== "search") return undefined;
+    const timer = setTimeout(() => loadCustomers(customerQuery), 250);
+    return () => clearTimeout(timer);
+  }, [customerOpen, customerMode, customerQuery, loadCustomers]);
+
+  useEffect(() => {
+    if (isSuperAdmin && branchCode) {
+      setRegisterForm((current) => ({ ...current, branch: branchCode }));
+    }
+  }, [branchCode, isSuperAdmin]);
+
+  useEffect(() => {
+    function onKeyDown(event) {
+      if (event.key === "F2") {
+        event.preventDefault();
+        scanRef.current?.focus();
+      }
+      if (event.key === "Escape" && customerOpen) {
+        setCustomerOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [customerOpen]);
+
+  const cartLines = useMemo(() => Object.values(cart), [cart]);
+  const currentQuoteKey = useMemo(
+    () =>
+      JSON.stringify({
+        branch: sellingBranchCode,
+        customer: customer?.id || null,
+        lines: cartLines.map((line) => [
+          line.productId,
+          line.variantId,
+          line.quantity,
+        ]),
+      }),
+    [cartLines, customer, sellingBranchCode],
+  );
+
+  function invalidateQuote() {
+    setQuote(null);
+    setQuoteKey("");
+    setQuoteError("");
+  }
+
+  function addItemToCart(product, variantId, quantity = 1) {
+    const item = sellableItems(product).find(
+      (entry) => (entry.variantId || null) === (variantId || null),
+    );
+    if (!item) {
+      setSearchError(
+        product.has_variants
+          ? "Select the exact variant before adding this product."
+          : "This product is not available as a saleable stock item.",
+      );
+      return false;
+    }
+    if (product.has_variants && !variantId) {
+      setSearchError("Select the exact variant before adding this product.");
+      return false;
+    }
+    if (item.available < quantity) {
+      setSearchError(
+        `Only ${item.available} available at ${sellingBranchCode || "your branch"}.`,
+      );
+      return false;
+    }
+
+    const key = cartKey(product.id, item.variantId);
+    const alreadyInCart = cart[key]?.quantity || 0;
+    if (alreadyInCart + quantity > item.available) {
+      setSearchError(
+        `Only ${item.available} available at ${sellingBranchCode || "your branch"}; ${alreadyInCart} already in cart.`,
+      );
+      return false;
+    }
+
+    setCart((current) => ({
+      ...current,
+      [key]: {
+        productId: product.id,
+        variantId: item.variantId,
+        name: product.name,
+        variantName: item.variantId ? item.name : null,
+        sku: item.sku,
+        barcode: item.barcode,
+        available: item.available,
+        quantity: (current[key]?.quantity || 0) + quantity,
+      },
+    }));
+    setNotice(`${product.name}${item.variantId ? ` · ${item.name}` : ""} added.`);
+    setSearchError("");
+    invalidateQuote();
+    return true;
+  }
+
+  const runSearch = useCallback(
+    async (rawQuery = query, { autoAdd = false } = {}) => {
+      const text = String(rawQuery || "").trim();
+      setQuery(text);
+      setSearchError("");
+      setNotice("");
+
+      if (!text) {
+        setResults([]);
+        setSearchMessage("Enter a product name, SKU, or barcode to search.");
+        return;
+      }
+      if (!branchReady) {
+        setSearchError(
+          isSuperAdmin
+            ? "Select an active selling branch before scanning."
+            : "Your account has no assigned selling branch.",
+        );
+        return;
+      }
+
+      try {
+        setSearching(true);
+        const params = { q: text };
+        if (isSuperAdmin) params.branch = sellingBranchCode;
+        const { data } = await api.get("/stock/items/", { params });
+        const ranked = rankStockProducts(data.products, text);
+        setResults(ranked);
+        setSearchMessage(
+          `${ranked.length} match${ranked.length === 1 ? "" : "es"} at ${data.branch?.code || sellingBranchCode}. Exact barcode/SKU matches are ranked first.`,
+        );
+
+        const defaults = {};
+        ranked.forEach(({ product, exactVariantId }) => {
+          defaults[product.id] = exactVariantId ||
+            (product.has_variants ? "" : sellableItems(product)[0]?.variantId || "");
+        });
+        setSelectedVariants((current) => ({ ...current, ...defaults }));
+
+        if (autoAdd && ranked.length > 0) {
+          const best = ranked[0];
+          if (best.rank === 0 && !best.product.has_variants) {
+            addItemToCart(best.product, null, 1);
+          } else if (best.rank === 0 && best.exactVariantId) {
+            addItemToCart(best.product, best.exactVariantId, 1);
+          } else if (best.product.has_variants) {
+            setSearchError(
+              "Exact variant required. Select the scanned variant before adding.",
+            );
+          }
+        }
+      } catch (err) {
+        fail(err, "Product lookup failed.", setSearchError);
+      } finally {
+        setSearching(false);
+      }
+    },
+    [addItemToCart, branchReady, isSuperAdmin, query, sellingBranchCode, navigate],
+  );
+
+  function handleSearchSubmit(event) {
+    event.preventDefault();
+    runSearch(query, { autoAdd: true });
+  }
+
+  function changeQuantity(key, delta) {
+    const line = cart[key];
+    if (!line) return;
+    const next = line.quantity + delta;
+    if (next <= 0) {
+      removeLine(key);
+      return;
+    }
+    if (next > line.available) {
+      setNotice(`Only ${line.available} available at ${sellingBranchCode}.`);
+      return;
+    }
+    setCart((current) => ({
+      ...current,
+      [key]: { ...current[key], quantity: next },
+    }));
+    invalidateQuote();
+  }
+
+  function removeLine(key) {
+    setCart((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    invalidateQuote();
+  }
+
+  function clearCart() {
+    setCart({});
+    setNotice("Cart cleared.");
+    invalidateQuote();
+  }
+
+  async function requestQuote() {
+    if (cartLines.length === 0) {
+      setQuoteError("Add at least one item before requesting a quote.");
+      return;
+    }
+    if (!branchReady) {
+      setQuoteError(
+        isSuperAdmin
+          ? "Select an active selling branch before requesting a quote."
+          : "Your account has no assigned selling branch.",
+      );
+      return;
+    }
+    try {
+      setQuoting(true);
+      const { data } = await api.post(
+        "/pos/quote/",
+        buildQuotePayload({
+          branchCode: isSuperAdmin ? sellingBranchCode : null,
+          customerId: customer?.id || null,
+          cart,
+        }),
+      );
+      setQuote(data);
+      setQuoteKey(
+        JSON.stringify({
+          branch: sellingBranchCode,
+          customer: customer?.id || null,
+          lines: cartLines.map((line) => [
+            line.productId,
+            line.variantId,
+            line.quantity,
+          ]),
+        }),
+      );
+      setQuoteError("");
+    } catch (err) {
+      setQuote(null);
+      fail(err, "The server quote could not be created.", setQuoteError);
+    } finally {
+      setQuoting(false);
+    }
+  }
+
+  function openCustomer(mode = "search") {
+    setCustomerMode(mode);
+    setCustomerOpen(true);
+    setCustomerError("");
+    setRegisterError("");
+    if (mode === "search") {
+      setCustomerQuery("");
+      loadCustomers("");
+    }
+  }
+
+  function selectCustomer(row) {
+    setCustomer(row);
+    setCustomerOpen(false);
+    setNotice(`Customer selected: ${row.name}.`);
+    invalidateQuote();
+  }
+
+  function updateRegisterField(field, value) {
+    setRegisterForm((current) => ({ ...current, [field]: value }));
+    setRegisterErrors((current) => ({ ...current, [field]: "" }));
+    setRegisterError("");
+  }
+
+  async function submitRegistration(event) {
+    event.preventDefault();
+    if (registering) return;
+
+    const errors = {};
+    if (registerForm.name.trim().length < 2) errors.name = "Enter at least two characters.";
+    if (!isValidPhoneInput(registerForm.phone)) {
+      errors.phone = "Use 8–15 digits. Spaces, +, - and brackets are allowed.";
+    }
+    if (
+      registerForm.email.trim() &&
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(registerForm.email.trim())
+    ) {
+      errors.email = "Enter a valid email address.";
+    }
+    if (isSuperAdmin && !registerForm.branch) {
+      errors.branch = "Select the originating branch for this customer.";
+    }
+    setRegisterErrors(errors);
+    if (Object.keys(errors).length > 0) return;
+    if (!capabilities.canManageCustomers) {
+      setRegisterError("Your role cannot register customers.");
+      return;
+    }
+
+    try {
+      setRegistering(true);
+      const name = registerForm.name.trim();
+      const phone = phoneForLookup(registerForm.phone);
+      const { data: matchData } = await api.post("/customers/duplicate-check/", {
+        name,
+        phone,
+      });
+      const exact = (matchData.exact_matches || []).filter(
+        (match) => String(match.id) !== String(customer?.id || ""),
+      );
+      const possible = (matchData.possible_matches || []).filter(
+        (match) => String(match.id) !== String(customer?.id || ""),
+      );
+      setDuplicates({
+        checked: true,
+        exact,
+        possible,
+        acknowledged: duplicates.acknowledged,
+      });
+
+      if (exact.length > 0) {
+        setRegisterError("This mobile number already belongs to a customer. Select that profile instead.");
+        return;
+      }
+      if (possible.length > 0 && !duplicates.acknowledged) {
+        setRegisterError("Possible matching customers were found. Review them and confirm before registering.");
+        return;
+      }
+
+      const payload = {
+        name,
+        phone,
+        email: registerForm.email.trim(),
+        address: registerForm.address.trim(),
+      };
+      if (isSuperAdmin) payload.branch = registerForm.branch;
+      const { data: created } = await api.post("/customers/", payload);
+      setRegisterForm(EMPTY_REGISTER);
+      setDuplicates(EMPTY_DUPLICATES);
+      selectCustomer(created);
+    } catch (err) {
+      if (err?.response?.status === 409 && err.response.data?.match) {
+        setDuplicates((current) => ({
+          ...current,
+          checked: true,
+          exact: [err.response.data.match],
+        }));
+      }
+      setRegisterErrors(mapCustomerFieldErrors(err?.response?.data));
+      fail(err, "The customer could not be registered.", setRegisterError);
+    } finally {
+      setRegistering(false);
+    }
+  }
+
+  const quoteIsFresh = Boolean(quote && quoteKey === currentQuoteKey);
+  const cartCount = cartLines.reduce((total, line) => total + line.quantity, 0);
+
+  return (
+    <AppShell contentClassName="app-content-pos">
+      <div className="pos-page flex min-h-[calc(100vh-64px)] w-full flex-col bg-surface text-on-surface">
+        <div className="flex w-full flex-col gap-space-md p-space-md lg:p-space-lg">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-space-sm bg-surface-container-lowest p-space-md rounded-xl shadow-sm">
+            <div className="flex items-center gap-space-md flex-wrap">
+              <div className="flex items-center gap-space-xs px-space-sm py-1 rounded-full bg-secondary-fixed text-on-secondary-fixed">
+                <span className="w-2 h-2 rounded-full bg-secondary animate-ping" />
+                <span className="font-label-sm text-label-sm uppercase tracking-wider">
+                  POS Active Session
+                </span>
+              </div>
+              <div className="h-4 w-px bg-surface-container-high hidden sm:block" />
+              <div className="flex items-center gap-space-xs text-on-surface-variant font-label-md text-label-md">
+                <span className="material-symbols-outlined text-[18px] text-secondary">
+                  receipt_long
+                </span>
+                <span>Review</span>
+                <strong className="text-on-surface font-semibold">draft quote only</strong>
+              </div>
+              <span className="px-space-xs py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">
+                {sellingBranchCode || "No selling branch"}
+              </span>
+            </div>
+            <div className="flex items-center gap-space-md flex-wrap">
+              <div className="flex items-center gap-space-xs px-space-md py-1.5 rounded-lg bg-surface-container text-on-surface shadow-inner">
+                <span className="material-symbols-outlined text-on-tertiary-container text-[18px]">
+                  barcode_scanner
+                </span>
+                <div className="flex flex-col">
+                  <span className="font-label-sm text-label-sm text-on-tertiary-container font-semibold">
+                    Scanner Ready
+                  </span>
+                  <span className="font-body-sm text-body-sm text-on-surface-variant">
+                    {isSuperAdmin ? "Select branch, then scan" : "Scoped to your branch"}
+                  </span>
+                </div>
+                <kbd className="px-1 py-0.5 bg-surface-container-lowest text-on-surface rounded text-[10px] font-semibold">
+                  F2
+                </kbd>
+              </div>
+              <button
+                type="button"
+                className="flex items-center gap-space-xs px-space-sm py-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container-high text-on-surface font-label-sm text-label-sm"
+                onClick={() => runSearch(query)}
+                disabled={searching}
+              >
+                <span className="material-symbols-outlined text-[16px]">sync</span>
+                <span>Refresh lookup</span>
+              </button>
+            </div>
+          </div>
+
+          {(notice || searchError || quoteError || customerError) && (
+            <div className="flex flex-col gap-space-xs">
+              {notice && (
+                <div className="p-space-sm rounded-lg bg-secondary-fixed text-on-secondary-fixed font-body-sm text-body-sm">
+                  {notice}
+                </div>
+              )}
+              {searchError && (
+                <div className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                  {searchError}
+                </div>
+              )}
+              {quoteError && (
+                <div className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                  {quoteError}
+                </div>
+              )}
+              {customerError && (
+                <div className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                  {customerError}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isSuperAdmin && !branchCode && (
+            <div className="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-space-sm">
+              <label className="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider">
+                Select active selling branch
+                <select
+                  className="mt-space-xs h-10 px-space-md rounded-lg bg-surface-container-low text-on-surface font-body-md text-body-md"
+                  value={branchCode}
+                  onChange={(event) => setBranchCode(event.target.value)}
+                >
+                  <option value="">Choose a branch…</option>
+                  {branches.map((branch) => (
+                    <option key={branch.id} value={branch.code}>
+                      {branch.code} · {branch.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="font-body-sm text-body-sm text-on-surface-variant">
+                Super Admin accounts must explicitly select the branch being sold from.
+                This is independent of where a customer was registered.
+              </span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-space-md items-start">
+            <div className="xl:col-span-8 flex flex-col gap-space-md">
+              <div className="bg-surface-container-lowest p-space-md rounded-xl shadow-sm flex flex-col gap-space-md">
+                <form
+                  id="pos-search-form"
+                  onSubmit={handleSearchSubmit}
+                  className="relative w-full flex items-center"
+                >
+                  <span className="material-symbols-outlined absolute left-3.5 text-on-surface-variant text-[20px] pointer-events-none">
+                    search
+                  </span>
+                  <input
+                    ref={scanRef}
+                    aria-label="Barcode, SKU, or product name"
+                    className="w-full h-10 pl-11 pr-28 rounded-lg bg-surface text-on-surface font-body-md text-body-md focus:bg-surface-container-lowest focus:ring-2 focus:ring-secondary outline-none"
+                    placeholder="Scan barcode or search by product name, SKU, or Code 128 barcode (F2)..."
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                  />
+                  <div className="absolute right-2.5 flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm">
+                      F2
+                    </span>
+                    {query && (
+                      <button
+                        type="button"
+                        className="p-1 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors bg-transparent"
+                        aria-label="Clear search"
+                        onClick={() => {
+                          setQuery("");
+                          setResults([]);
+                          setSearchMessage("Enter a product name, SKU, or barcode to search.");
+                        }}
+                      >
+                        <span className="material-symbols-outlined text-[18px]">clear</span>
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                <div className="flex flex-col sm:flex-row gap-space-sm sm:items-center justify-between">
+                  <div className="flex items-center gap-space-xs overflow-x-auto pb-1 scrollbar-none">
+                    <span className="px-space-md py-1.5 rounded-full bg-primary text-on-primary font-label-sm text-label-sm whitespace-nowrap shadow-sm">
+                      Exact barcode / SKU first
+                    </span>
+                    <span className="px-space-md py-1.5 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm whitespace-nowrap">
+                      Branch {sellingBranchCode || "—"}
+                    </span>
+                    <span className="px-space-md py-1.5 rounded-full bg-surface-container text-on-surface font-label-sm text-label-sm whitespace-nowrap">
+                      No legacy stock assigned to variants
+                    </span>
+                  </div>
+                  <button
+                    type="submit"
+                    form="pos-search-form"
+                    onClick={() => runSearch(query, { autoAdd: true })}
+                    className="h-9 px-space-md rounded-lg bg-primary hover:bg-on-surface text-on-primary font-label-md text-label-md shadow-sm whitespace-nowrap"
+                    disabled={searching}
+                  >
+                    {searching ? "Searching…" : "Scan / Search"}
+                  </button>
+                </div>
+                <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">
+                  {searchMessage}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-space-md">
+                {results.map(({ product, rank, exactVariantId }) => {
+                  const items = sellableItems(product);
+                  const selectedVariant = selectedVariants[product.id] || "";
+                  const selectedItem = items.find(
+                    (item) => (item.variantId || "") === selectedVariant,
+                  );
+                  const displayItem = selectedItem || items[0];
+                  return (
+                    <div
+                      key={product.id}
+                      className="bg-surface-container-lowest rounded-xl p-space-md flex flex-col justify-between shadow-sm hover:shadow-md transition-shadow group relative overflow-hidden"
+                    >
+                      <div className="flex flex-col gap-space-xs">
+                        <div className="flex items-start justify-between gap-1">
+                          <span className="font-label-sm text-label-sm uppercase tracking-wider text-secondary font-semibold">
+                            {product.brand || "Catalog item"}
+                          </span>
+                          {rank === 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed font-label-sm text-label-sm font-semibold">
+                              Exact match
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="font-headline-md text-headline-md text-on-surface leading-snug font-semibold mb-0">
+                          {product.name}
+                        </h3>
+                        <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">
+                          {product.category || "Optical retail item"}
+                        </p>
+                        <div className="bg-surface-container-low p-1.5 rounded-lg flex flex-col gap-0.5 text-on-surface-variant font-label-sm text-label-sm mt-1">
+                          <div className="flex justify-between items-center gap-2">
+                            <span className="font-mono truncate">{product.sku}</span>
+                            {product.barcode && (
+                              <span className="font-mono text-[10px] truncate">
+                                {product.barcode}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex justify-between items-center">
+                            <span>
+                              {product.has_variants ? "Exact variant required" : "Standard item"}
+                            </span>
+                            <span
+                              className={
+                                displayItem?.available
+                                  ? "text-on-tertiary-container font-semibold"
+                                  : "text-error font-semibold"
+                              }
+                            >
+                              {displayItem?.available || 0} at branch
+                            </span>
+                          </div>
+                        </div>
+
+                        {product.legacy_stock && product.has_variants && (
+                          <div className="p-space-xs rounded bg-error-container text-on-error-container font-body-sm text-body-sm">
+                            {product.legacy_stock.note}
+                          </div>
+                        )}
+
+                        {product.has_variants ? (
+                          <div className="flex flex-col gap-1 mt-1">
+                            <span className="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider">
+                              Select exact variant
+                            </span>
+                            <div className="flex flex-wrap gap-1">
+                              {items.length === 0 && (
+                                <span className="font-body-sm text-body-sm text-error">
+                                  No selectable variant stock at this branch.
+                                </span>
+                              )}
+                              {items.map((item) => {
+                                const active = (item.variantId || "") === selectedVariant;
+                                return (
+                                  <button
+                                    key={item.variantId}
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedVariants((current) => ({
+                                        ...current,
+                                        [product.id]: item.variantId,
+                                      }))
+                                    }
+                                    disabled={item.available < 1}
+                                    className={`px-2 py-1 rounded-lg font-label-sm text-label-sm transition-colors ${
+                                      active
+                                        ? "bg-secondary text-on-secondary shadow-sm"
+                                        : "bg-surface-container text-on-surface hover:bg-surface-container-high"
+                                    }`}
+                                  >
+                                    {item.name} · {item.available}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="font-label-sm text-label-sm text-on-tertiary-container font-semibold">
+                            Product-level stock applies only to this standard item.
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="pt-space-md mt-space-sm flex items-center justify-between gap-space-sm">
+                        <div>
+                          <span className="font-label-sm text-label-sm text-on-surface-variant block">
+                            Unit price
+                          </span>
+                          <span className="font-body-sm text-body-sm text-on-surface-variant">
+                            confirmed by server quote
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            addItemToCart(product, selectedVariant || null, 1)
+                          }
+                          disabled={!displayItem || displayItem.available < 1}
+                          className="h-9 px-space-md rounded-lg bg-primary hover:bg-on-surface text-on-primary font-label-md text-label-md flex items-center gap-1.5 transition-colors shadow-sm"
+                        >
+                          <span className="material-symbols-outlined text-[18px]">
+                            add_shopping_cart
+                          </span>
+                          <span>Add</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-space-md">
+                <div className="flex items-center justify-between pb-space-xs">
+                  <div className="flex items-center gap-space-xs">
+                    <span className="material-symbols-outlined text-[20px] text-primary">
+                      shopping_basket
+                    </span>
+                    <h2 className="font-headline-md text-headline-md text-on-surface font-bold mb-0">
+                      Active Cart
+                    </h2>
+                    <span className="px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed font-label-sm text-label-sm font-bold ml-1">
+                      {cartCount} {cartCount === 1 ? "unit" : "units"}
+                    </span>
+                  </div>
+                  {cartLines.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearCart}
+                      className="text-error hover:bg-error-container/40 p-1 rounded font-label-sm text-label-sm flex items-center gap-0.5 transition-colors bg-transparent"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">delete_sweep</span>
+                      <span>Clear</span>
+                    </button>
+                  )}
+                </div>
+
+                {cartLines.length === 0 ? (
+                  <div className="p-space-md rounded-lg bg-surface-container-low text-on-surface-variant font-body-md text-body-md">
+                    Scan a barcode or search by SKU to add stock from the selling branch.
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-space-sm max-h-[340px] overflow-y-auto pr-1">
+                    {cartLines.map((line) => {
+                      const key = cartKey(line.productId, line.variantId);
+                      return (
+                        <div
+                          key={key}
+                          className="bg-surface-container-low p-space-sm rounded-lg flex flex-col md:flex-row md:items-center justify-between gap-space-sm"
+                        >
+                          <div className="flex flex-col">
+                            <span className="font-label-md text-label-md text-on-surface font-semibold">
+                              {line.name}
+                              {line.variantName ? ` · ${line.variantName}` : ""}
+                            </span>
+                            <span className="font-mono text-[11px] text-on-surface-variant">
+                              {line.sku}
+                              {line.barcode ? ` · ${line.barcode}` : ""}
+                            </span>
+                            <span className="font-body-sm text-body-sm text-on-surface-variant">
+                              {line.available} available at {sellingBranchCode}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-space-sm">
+                            <div className="flex items-center rounded-lg bg-surface-container-lowest border border-outline-variant/30 overflow-hidden">
+                              <button
+                                type="button"
+                                aria-label={`Decrease ${line.name} quantity`}
+                                className="w-8 h-8 text-on-surface hover:bg-surface-container-high bg-transparent"
+                                onClick={() => changeQuantity(key, -1)}
+                              >
+                                −
+                              </button>
+                              <span className="w-8 text-center font-label-md text-label-md font-semibold">
+                                {line.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`Increase ${line.name} quantity`}
+                                className="w-8 h-8 text-on-surface hover:bg-surface-container-high bg-transparent"
+                                onClick={() => changeQuantity(key, 1)}
+                                disabled={line.quantity >= line.available}
+                              >
+                                +
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${line.name}`}
+                              className="text-on-surface-variant hover:text-error p-0.5 bg-transparent"
+                              onClick={() => removeLine(key)}
+                            >
+                              <span className="material-symbols-outlined text-[18px]">close</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="xl:col-span-4 flex flex-col gap-space-md xl:sticky xl:top-20">
+              <div className="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-space-sm">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-space-xs text-on-surface font-label-md text-label-md">
+                    <span className="material-symbols-outlined text-secondary text-[20px]">
+                      person_check
+                    </span>
+                    <span>Attached Customer</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openCustomer("search")}
+                    className="text-secondary hover:text-on-secondary-container font-label-sm text-label-sm font-semibold flex items-center gap-0.5 bg-transparent"
+                  >
+                    <span>{customer ? "Change" : "Select"}</span>
+                    <span className="material-symbols-outlined text-[14px]">edit</span>
+                  </button>
+                </div>
+
+                {customer ? (
+                  <div className="bg-surface-container-low p-space-sm rounded-lg flex flex-col gap-space-xs">
+                    <div className="flex items-center justify-between gap-space-sm">
+                      <span className="font-headline-md text-headline-md text-on-surface font-bold">
+                        {customer.name}
+                      </span>
+                      <span className="px-space-xs py-0.5 rounded bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm font-mono">
+                        #{customer.id}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-on-surface-variant font-body-sm text-body-sm">
+                      <span className="flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[14px]">call</span>
+                        {customer.phone}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-body-sm text-body-sm text-on-surface-variant">
+                      <span>Registered at</span>
+                      <span className="text-on-surface font-medium">
+                        {customer.originating_branch_code ||
+                          customer.originating_branch?.code ||
+                          "—"}
+                      </span>
+                    </div>
+                    <div className="mt-1 pt-1.5 flex items-center justify-between bg-surface-container-lowest px-2 py-1 rounded">
+                      <span className="font-label-sm text-label-sm text-on-tertiary-container">
+                        Selling branch is independent: {sellingBranchCode || "—"}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-surface-container-low p-space-sm rounded-lg flex flex-col gap-space-xs">
+                    <span className="font-headline-md text-headline-md text-on-surface-variant">
+                      Customer selection pending
+                    </span>
+                    <span className="font-body-sm text-body-sm text-on-surface-variant">
+                      Search the shared customer directory or register a new customer. Originating
+                      branch never restricts the selling branch.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openCustomer("search")}
+                      className="h-9 px-space-md rounded-lg bg-primary hover:bg-on-surface text-on-primary font-label-md text-label-md"
+                    >
+                      Select customer
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-space-md">
+                <div className="flex items-center justify-between gap-space-sm">
+                  <div className="flex items-center gap-space-xs">
+                    <span className="material-symbols-outlined text-secondary text-[20px]">
+                      calculate
+                    </span>
+                    <h3 className="font-headline-md text-headline-md text-on-surface mb-0">
+                      Server Quote
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={requestQuote}
+                    disabled={quoting || cartLines.length === 0}
+                    className="h-9 px-space-md rounded-lg bg-surface-container hover:bg-surface-container-high text-on-surface font-label-md text-label-md"
+                  >
+                    {quoting ? "Checking…" : "Refresh quote"}
+                  </button>
+                </div>
+
+                {!quote && !quoteError && (
+                  <div className="p-space-md rounded-lg bg-surface-container-low text-on-surface-variant font-body-sm text-body-sm">
+                    Add items, then request a read-only quote. Prices and availability always
+                    come from the server.
+                  </div>
+                )}
+
+                {quote && (
+                  <div className="flex flex-col gap-space-sm">
+                    <div className="flex items-center justify-between gap-space-sm">
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-label-sm text-label-sm font-semibold ${
+                          quote.status === "blocked"
+                            ? "bg-error-container text-on-error-container"
+                            : "bg-secondary-fixed text-on-secondary-fixed"
+                        }`}
+                      >
+                        {quote.status === "blocked" ? "Blocked" : "Ready for review"}
+                      </span>
+                      {!quoteIsFresh && (
+                        <span className="font-label-sm text-label-sm text-error">
+                          Cart changed — refresh required
+                        </span>
+                      )}
+                    </div>
+
+                    {quote.blocking_issues?.length > 0 && (
+                      <div className="p-space-sm rounded-lg bg-error-container text-on-error-container flex flex-col gap-1">
+                        {quote.blocking_issues.map((issue, index) => (
+                          <span key={`${issue.line}-${index}`} className="font-body-sm text-body-sm">
+                            Line {issue.line} ({issue.sku}): {issue.message}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-1">
+                      {(quote.lines || []).map((line) => (
+                        <div
+                          key={`${line.product}-${line.variant || "product"}`}
+                          className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-0.5"
+                        >
+                          <div className="flex items-start justify-between gap-space-sm">
+                            <span className="font-label-md text-label-md text-on-surface font-semibold">
+                              {line.name}
+                              {line.variant_name ? ` · ${line.variant_name}` : ""}
+                            </span>
+                            <span className="font-label-md text-label-md font-semibold whitespace-nowrap">
+                              {formatCurrency(line.line_subtotal)}
+                            </span>
+                          </div>
+                          <span className="font-body-sm text-body-sm text-on-surface-variant">
+                            {line.quantity} × {formatCurrency(line.unit_price)} · price from{" "}
+                            {line.price_source} · {line.available_quantity} available at{" "}
+                            {quote.branch?.code}
+                          </span>
+                          {line.issues?.length > 0 && (
+                            <span className="font-body-sm text-body-sm text-error">
+                              {line.issues.join(" ")}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex justify-between items-center font-body-md text-body-md text-on-surface-variant">
+                      <span>Server-confirmed item subtotal</span>
+                      <span className="font-mono text-on-surface font-medium">
+                        {formatCurrency(quote.subtotal)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center font-body-md text-body-md text-on-surface-variant">
+                      <span>Discount / GST / round off</span>
+                      <span className="font-mono text-on-surface-variant">not calculated</span>
+                    </div>
+                    <div className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm">
+                      <div>
+                        <span className="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant font-semibold block">
+                          Final payable
+                        </span>
+                        <span className="font-body-sm text-body-sm text-on-surface-variant">
+                          {quote.final_payable_status}
+                        </span>
+                      </div>
+                      <span className="font-headline-md text-headline-md text-secondary font-bold">
+                        Pending
+                      </span>
+                    </div>
+
+                    {quote.unresolved_rules?.length > 0 && (
+                      <div className="p-space-sm rounded-lg bg-surface-container-high/40 flex flex-col gap-1">
+                        <span className="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant font-semibold">
+                          Unresolved business rules
+                        </span>
+                        {quote.unresolved_rules.map((rule) => (
+                          <span key={rule.code} className="font-body-sm text-body-sm text-on-surface-variant">
+                            {rule.message}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled
+                  className="w-full py-3 px-space-lg rounded-xl bg-surface-container-high text-on-surface-variant font-headline-md text-body-lg font-bold flex items-center justify-center gap-space-xs cursor-not-allowed"
+                >
+                  <span className="material-symbols-outlined text-[18px]">lock</span>
+                  <span>Payment &amp; invoice unavailable in this slice</span>
+                </button>
+                <p className="font-body-sm text-body-sm text-on-surface-variant text-center mb-0">
+                  Read-only review. No discount, payment, invoice, or stock movement is created.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {customerOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-space-md bg-inverse-surface/40 backdrop-blur-md">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="customer-dialog-title"
+              className="w-full max-w-[860px] max-h-[92vh] flex flex-col bg-surface-container-lowest rounded-xl shadow-2xl overflow-hidden"
+            >
+              <div className="px-space-lg py-space-md bg-surface-container-low flex items-start justify-between gap-space-md">
+                <div className="flex items-start gap-space-md">
+                  <div className="w-10 h-10 rounded-xl bg-primary flex items-center justify-center text-on-primary shrink-0 shadow-sm mt-0.5">
+                    <span className="material-symbols-outlined text-[22px]">person_search</span>
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center gap-space-sm flex-wrap">
+                      <h1
+                        id="customer-dialog-title"
+                        className="font-headline-md text-headline-md text-on-surface font-semibold tracking-tight mb-0"
+                      >
+                        Select or register customer for POS sale
+                      </h1>
+                      <span className="px-space-xs py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                        Chain-wide lookup
+                      </span>
+                    </div>
+                    <p className="font-body-sm text-body-sm text-on-surface-variant max-w-xl mb-0">
+                      Search by name or mobile. Customer origin never changes the cashier’s
+                      authorized selling branch.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close customer dialog"
+                  onClick={() => setCustomerOpen(false)}
+                  className="w-8 h-8 rounded-lg bg-surface hover:bg-surface-container-high text-on-surface flex items-center justify-center transition-colors shrink-0"
+                >
+                  <span className="material-symbols-outlined text-[20px]">close</span>
+                </button>
+              </div>
+
+              <div className="px-space-lg pt-space-md pb-space-xs flex items-center justify-between gap-space-sm bg-surface-container-lowest">
+                <div className="flex p-1 bg-surface-container rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setCustomerMode("search")}
+                    className={`px-space-md py-1.5 rounded-lg font-label-md text-label-md font-semibold flex items-center gap-2 ${
+                      customerMode === "search"
+                        ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                        : "text-on-surface-variant hover:text-on-surface bg-transparent"
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[18px] text-secondary">
+                      manage_search
+                    </span>
+                    Existing customer search
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCustomerMode("register")}
+                    className={`px-space-md py-1.5 rounded-lg font-label-md text-label-md font-semibold flex items-center gap-2 ${
+                      customerMode === "register"
+                        ? "bg-surface-container-lowest text-on-surface shadow-sm"
+                        : "text-on-surface-variant hover:text-on-surface bg-transparent"
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[18px]">person_add</span>
+                    Quick register
+                  </button>
+                </div>
+                <span className="hidden sm:flex items-center gap-space-xs font-label-sm text-label-sm text-on-surface-variant">
+                  <span className="w-2 h-2 rounded-full bg-tertiary-fixed-dim animate-pulse" />
+                  Selling branch {sellingBranchCode || "—"}
+                </span>
+              </div>
+
+              {customerMode === "search" ? (
+                <div className="px-space-lg py-space-md flex flex-col gap-space-md overflow-y-auto">
+                  <div className="relative w-full">
+                    <span className="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-secondary text-[22px]">
+                      search
+                    </span>
+                    <input
+                      aria-label="Search customers"
+                      className="w-full h-12 pl-12 pr-4 rounded-xl bg-surface-container-low text-on-surface font-body-lg text-body-lg focus:outline-none focus:ring-2 focus:ring-secondary"
+                      placeholder="Search by customer name or mobile number..."
+                      value={customerQuery}
+                      onChange={(event) => setCustomerQuery(event.target.value)}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between">
+                    <span className="font-label-sm text-label-sm text-on-surface-variant font-semibold tracking-wide uppercase">
+                      {customers.length} matching customer{customers.length === 1 ? "" : "s"}
+                    </span>
+                    <span className="font-body-sm text-body-sm text-outline">
+                      {customerLoading ? "Searching…" : "Sorted by name"}
+                    </span>
+                  </div>
+
+                  {customerError && (
+                    <div className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                      {customerError}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-space-sm">
+                    {customers.length === 0 && !customerLoading && (
+                      <div className="p-space-md rounded-xl bg-surface-container-low text-on-surface-variant font-body-md text-body-md">
+                        No customers matched. Quick register can create one after duplicate
+                        review.
+                      </div>
+                    )}
+                    {customers.map((row) => (
+                      <div
+                        key={row.id}
+                        className="p-space-md rounded-xl bg-surface-container-lowest hover:bg-surface-container-low transition-all duration-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-space-sm"
+                      >
+                        <div className="flex items-start gap-space-md">
+                          <div className="w-11 h-11 rounded-xl bg-surface-container-high flex items-center justify-center text-on-surface-variant font-label-md text-label-md font-semibold shrink-0">
+                            {initials(row.name)}
+                          </div>
+                          <div className="flex flex-col">
+                            <div className="flex items-center gap-space-sm flex-wrap">
+                              <span className="font-headline-md text-headline-md text-on-surface font-semibold">
+                                {row.name}
+                              </span>
+                              <span className="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-mono text-on-surface-variant">
+                                #{row.id}
+                              </span>
+                              <span className="font-label-sm text-label-sm px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed">
+                                Origin {row.originating_branch_code || row.originating_branch?.code || "—"}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-space-md mt-1 font-body-sm text-body-sm text-on-surface-variant flex-wrap">
+                              <span className="flex items-center gap-1 font-semibold text-on-surface">
+                                <span className="material-symbols-outlined text-[15px] text-secondary">
+                                  phone_iphone
+                                </span>
+                                {row.phone}
+                              </span>
+                              {row.email && <span>• {row.email}</span>}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => selectCustomer(row)}
+                          className="h-10 px-space-md rounded-lg bg-secondary hover:bg-on-secondary-container text-on-secondary font-label-md text-label-md font-semibold flex items-center gap-2 shadow-sm shrink-0"
+                        >
+                          <span>Select customer</span>
+                          <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <form
+                  onSubmit={submitRegistration}
+                  className="px-space-lg py-space-md grid grid-cols-1 md:grid-cols-12 gap-space-md overflow-y-auto"
+                >
+                  <div className="md:col-span-12 flex items-center gap-2 p-space-sm rounded-lg bg-surface-container-low">
+                    <span className="material-symbols-outlined text-secondary text-[20px]">bolt</span>
+                    <span className="font-label-md text-label-md font-semibold text-on-surface">
+                      Express customer creation with duplicate check
+                    </span>
+                    <span className="font-body-sm text-body-sm text-on-surface-variant">
+                      {isSuperAdmin
+                        ? "Choose the customer's originating branch; selling branch is selected separately."
+                        : `Origins at your assigned branch ${assignedBranchCode || "—"}.`}
+                    </span>
+                  </div>
+
+                  <div className="md:col-span-6 flex flex-col gap-1.5">
+                    <label className="font-label-sm text-label-sm font-semibold text-on-surface uppercase tracking-wider">
+                      Customer full name *
+                    </label>
+                    <input
+                      className="h-10 px-3 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md focus:outline-none focus:ring-2 focus:ring-secondary"
+                      placeholder="Enter full name"
+                      value={registerForm.name}
+                      onChange={(event) => updateRegisterField("name", event.target.value)}
+                    />
+                    {registerErrors.name && (
+                      <span className="font-body-sm text-body-sm text-error">{registerErrors.name}</span>
+                    )}
+                  </div>
+
+                  <div className="md:col-span-6 flex flex-col gap-1.5">
+                    <label className="font-label-sm text-label-sm font-semibold text-on-surface uppercase tracking-wider">
+                      Mobile number *
+                    </label>
+                    <input
+                      className="w-full h-10 px-3 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md focus:outline-none focus:ring-2 focus:ring-secondary"
+                      placeholder="10-digit mobile number"
+                      value={registerForm.phone}
+                      onChange={(event) => updateRegisterField("phone", event.target.value)}
+                    />
+                    {registerErrors.phone && (
+                      <span className="font-body-sm text-body-sm text-error">{registerErrors.phone}</span>
+                    )}
+                  </div>
+
+                  <div className="md:col-span-6 flex flex-col gap-1.5">
+                    <label className="font-label-sm text-label-sm font-semibold text-on-surface uppercase tracking-wider">
+                      Email address
+                    </label>
+                    <input
+                      className="h-10 px-3 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md focus:outline-none focus:ring-2 focus:ring-secondary"
+                      placeholder="patient@example.com"
+                      value={registerForm.email}
+                      onChange={(event) => updateRegisterField("email", event.target.value)}
+                    />
+                    {registerErrors.email && (
+                      <span className="font-body-sm text-body-sm text-error">{registerErrors.email}</span>
+                    )}
+                  </div>
+
+                  <div className="md:col-span-6 flex flex-col gap-1.5">
+                    <label className="font-label-sm text-label-sm font-semibold text-on-surface uppercase tracking-wider">
+                      Address
+                    </label>
+                    <input
+                      className="h-10 px-3 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md focus:outline-none focus:ring-2 focus:ring-secondary"
+                      placeholder="Optional address"
+                      value={registerForm.address}
+                      onChange={(event) => updateRegisterField("address", event.target.value)}
+                    />
+                  </div>
+
+                  {isSuperAdmin && (
+                    <div className="md:col-span-12 flex flex-col gap-1.5">
+                      <label className="font-label-sm text-label-sm font-semibold text-on-surface uppercase tracking-wider">
+                        Originating branch *
+                      </label>
+                      <select
+                        className="h-10 px-3 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md focus:outline-none focus:ring-2 focus:ring-secondary"
+                        value={registerForm.branch}
+                        onChange={(event) => updateRegisterField("branch", event.target.value)}
+                      >
+                        <option value="">Choose a branch…</option>
+                        {branches.map((branch) => (
+                          <option key={branch.id} value={branch.code}>
+                            {branch.code} · {branch.name}
+                          </option>
+                        ))}
+                      </select>
+                      {registerErrors.branch && (
+                        <span className="font-body-sm text-body-sm text-error">{registerErrors.branch}</span>
+                      )}
+                    </div>
+                  )}
+
+                  {duplicates.checked && (
+                    <div className="md:col-span-12 p-space-md rounded-xl bg-surface-container-low flex flex-col gap-space-sm">
+                      <span className="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant font-semibold">
+                        Duplicate review
+                      </span>
+                      {duplicates.exact.map((match) => (
+                        <div
+                          key={`exact-${match.id}`}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-space-sm p-space-sm rounded-lg bg-error-container text-on-error-container"
+                        >
+                          <span className="font-body-sm text-body-sm">
+                            Exact mobile match: {match.name} · {match.phone} · origin {match.originating_branch}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => selectCustomer(match)}
+                            className="h-8 px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-label-sm text-label-sm"
+                          >
+                            Use existing customer
+                          </button>
+                        </div>
+                      ))}
+                      {duplicates.possible.map((match) => (
+                        <div
+                          key={`possible-${match.id}`}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-space-sm p-space-sm rounded-lg bg-surface-container text-on-surface"
+                        >
+                          <span className="font-body-sm text-body-sm">
+                            Possible match: {match.name} · {match.phone} · origin {match.originating_branch}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => selectCustomer(match)}
+                            className="h-8 px-space-md rounded-lg bg-surface-container-lowest text-secondary font-label-sm text-label-sm"
+                          >
+                            Use this customer
+                          </button>
+                        </div>
+                      ))}
+                      {duplicates.exact.length === 0 && duplicates.possible.length > 0 && (
+                        <label className="flex items-center gap-space-xs font-body-sm text-body-sm text-on-surface-variant">
+                          <input
+                            type="checkbox"
+                            checked={duplicates.acknowledged}
+                            onChange={(event) =>
+                              setDuplicates((current) => ({
+                                ...current,
+                                acknowledged: event.target.checked,
+                              }))
+                            }
+                            className="accent-secondary w-4 h-4"
+                          />
+                          I reviewed the possible matches and want to register a new customer.
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {registerError && (
+                    <div className="md:col-span-12 p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                      {registerError}
+                    </div>
+                  )}
+
+                  <div className="md:col-span-12 pt-2 flex items-center justify-end gap-space-md">
+                    <button
+                      type="button"
+                      onClick={() => setCustomerMode("search")}
+                      className="h-10 px-4 rounded-lg bg-surface-container text-on-surface font-label-md text-label-md"
+                    >
+                      Back to search
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={registering}
+                      className="h-10 px-6 rounded-lg bg-primary hover:bg-on-surface text-on-primary font-label-md text-label-md font-semibold flex items-center gap-2 shadow-sm"
+                    >
+                      <span className="material-symbols-outlined text-[18px]">how_to_reg</span>
+                      <span>{registering ? "Creating…" : "Create & select customer"}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="px-space-lg py-space-md bg-surface-container-low flex flex-col sm:flex-row items-center justify-between gap-space-md">
+                <span className="font-body-sm text-body-sm text-on-surface-variant">
+                  Selling branch {sellingBranchCode || "—"} · customer origin is retained for records
+                  only.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCustomerOpen(false)}
+                  className="h-9 px-space-md rounded-lg bg-surface-container-lowest hover:bg-surface-container text-on-surface font-label-md text-label-md shadow-sm"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </AppShell>
+  );
+}

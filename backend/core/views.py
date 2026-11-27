@@ -41,6 +41,7 @@ from .serializers import (
     ProductVariantSerializer,
     ProductSerializer,
     OpticoTokenObtainPairSerializer,
+    PosQuoteSerializer,
     current_stock_quantity,
     stock_is_established,
     validate_stock_item,
@@ -421,6 +422,19 @@ class StockBalanceView(APIView):
                 ),
             }
         )
+
+
+class PosQuoteView(APIView):
+    """Read-only checkout pricing and availability check."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = PosQuoteSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        return Response(serializer.validated_data["quote"])
 
 
 class StockEntryView(APIView):

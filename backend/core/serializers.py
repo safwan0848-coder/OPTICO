@@ -1358,6 +1358,189 @@ class StockEntrySerializer(serializers.Serializer):
                     ) from exc
 
 
+def validate_pos_sale_item(product, variant):
+    """Return item-level sale issues without attributing legacy stock to variants."""
+    issues = []
+    if not product.is_active:
+        issues.append("This product is inactive and cannot be sold.")
+    if product.variants.exists():
+        if variant is None:
+            issues.append("Select the exact variant for this product.")
+        else:
+            if variant.product_id != product.pk:
+                issues.append("This variant does not belong to the selected product.")
+            if not variant.is_active:
+                issues.append("This variant is inactive and cannot be sold.")
+    elif variant is not None:
+        issues.append("This product has no variants; omit the variant.")
+    return issues
+
+
+class PosQuoteLineSerializer(serializers.Serializer):
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    quantity = PositiveWholeNumberField(min_value=1)
+
+
+class PosQuoteSerializer(serializers.Serializer):
+    """Read-only checkout quote: confirmed prices, availability and open rules.
+
+    It deliberately does not calculate tax-inclusive totals, discounts, payments
+    or stock movements. The MVP has not fixed the GST price basis or rounding
+    rule, so the final payable amount stays pending.
+    """
+
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    customer = serializers.PrimaryKeyRelatedField(
+        queryset=Customer.objects.all(), required=False, allow_null=True
+    )
+    lines = PosQuoteLineSerializer(many=True)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+
+        branch = resolve_stock_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        attrs["branch"] = branch
+
+        lines = attrs.get("lines") or []
+        if not lines:
+            raise serializers.ValidationError(
+                {"lines": "Add at least one item to the cart."}
+            )
+
+        grouped = {}
+        order = []
+        for line in lines:
+            product = line["product"]
+            variant = line.get("variant")
+            key = (product.pk, variant.pk if variant is not None else None)
+            if key not in grouped:
+                grouped[key] = {
+                    "product": product,
+                    "variant": variant,
+                    "quantity": 0,
+                }
+                order.append(key)
+            grouped[key]["quantity"] += line["quantity"]
+
+        product_ids = [entry["product"].pk for entry in grouped.values()]
+        stock_rows = BranchStock.objects.filter(
+            branch=branch, product_id__in=product_ids
+        ).values_list("product_id", "variant_id", "quantity_on_hand")
+        stock_map = {
+            (product_id, variant_id): quantity
+            for product_id, variant_id, quantity in stock_rows
+        }
+
+        quote_lines = []
+        blocking_issues = []
+        for position, key in enumerate(order, start=1):
+            entry = grouped[key]
+            product = entry["product"]
+            variant = entry["variant"]
+            quantity = entry["quantity"]
+            issues = validate_pos_sale_item(product, variant)
+
+            available = 0
+            if not issues:
+                available = stock_map.get(key, 0)
+                if available < quantity:
+                    issues.append(
+                        f"Only {available} available at {branch.code}; "
+                        f"{quantity} requested."
+                    )
+
+            price = (
+                variant.sell_price
+                if variant is not None and variant.sell_price is not None
+                else product.sell_price
+            )
+            gst_rate = (
+                variant.gst_rate
+                if variant is not None and variant.gst_rate is not None
+                else product.gst_rate
+            )
+            line_subtotal = (price * quantity).quantize(Decimal("0.01"))
+
+            for message in issues:
+                blocking_issues.append(
+                    {
+                        "line": position,
+                        "sku": (variant.sku if variant is not None else product.sku),
+                        "message": message,
+                    }
+                )
+
+            quote_lines.append(
+                {
+                    "line": position,
+                    "product": product.pk,
+                    "variant": variant.pk if variant is not None else None,
+                    "name": product.name,
+                    "variant_name": variant.name if variant is not None else None,
+                    "sku": variant.sku if variant is not None else product.sku,
+                    "barcode": variant.barcode if variant is not None else product.barcode,
+                    "quantity": quantity,
+                    "available_quantity": available,
+                    "sufficient": not issues,
+                    "unit_price": str(price.quantize(Decimal("0.01"))),
+                    "price_source": (
+                        "variant" if variant is not None and variant.sell_price is not None
+                        else "product"
+                    ),
+                    "gst_rate": str(gst_rate),
+                    "line_subtotal": str(line_subtotal),
+                    "issues": issues,
+                }
+            )
+
+        subtotal = sum(
+            (Decimal(line["line_subtotal"]) for line in quote_lines), Decimal("0.00")
+        ).quantize(Decimal("0.01"))
+        customer = attrs.get("customer")
+        unresolved_rules = [
+            {
+                "code": "gst_price_basis",
+                "message": "Confirm whether GST is inclusive or exclusive of the unit price.",
+            },
+            {
+                "code": "rounding_rule",
+                "message": "Confirm the invoice-level rounding rule before a payable total can be finalized.",
+            },
+        ]
+
+        attrs["quote"] = {
+            "type": "read_only_checkout_quote",
+            "branch": BranchSerializer(branch).data,
+            "customer": (
+                customer_match_summary(customer) if customer is not None else None
+            ),
+            "actor": request.user.email,
+            "status": "blocked" if blocking_issues else "ready_for_review",
+            "lines": quote_lines,
+            "subtotal": str(subtotal),
+            "discount": None,
+            "gst_amount": None,
+            "round_off": None,
+            "final_payable": None,
+            "final_payable_status": "pending_business_rules",
+            "blocking_issues": blocking_issues,
+            "unresolved_rules": unresolved_rules,
+            "notes": [
+                "Prices are the current shared catalog prices; no client totals were accepted.",
+                "No invoice, payment or stock movement was created.",
+                "Legacy product-level stock is never assigned to a variant.",
+            ],
+        }
+        return attrs
+
+
 class OpticoTokenObtainPairSerializer(TokenObtainPairSerializer):
     """JWT login that also returns the authenticated user's branch context."""
 
