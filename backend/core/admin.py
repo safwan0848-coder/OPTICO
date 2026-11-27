@@ -10,6 +10,9 @@ from .models import (
     ProductImage,
     ProductVariant,
     StockMovement,
+    StockTransfer,
+    StockTransferEvent,
+    StockTransferLine,
     User,
 )
 
@@ -131,3 +134,74 @@ class StockMovementAdmin(admin.ModelAdmin):
         "actor__email",
     )
     readonly_fields = ("posted_at", "idempotency_key")
+
+
+class StockTransferLineInline(admin.TabularInline):
+    model = StockTransferLine
+    extra = 0
+    fields = (
+        "product",
+        "variant",
+        "quantity_requested",
+        "quantity_approved",
+        "quantity_dispatched",
+        "quantity_received",
+        "quantity_discrepancy",
+    )
+    readonly_fields = (
+        "quantity_requested",
+        "quantity_approved",
+        "quantity_dispatched",
+        "quantity_received",
+        "quantity_discrepancy",
+    )
+
+
+@admin.register(StockTransfer)
+class StockTransferAdmin(admin.ModelAdmin):
+    inlines = (StockTransferLineInline,)
+    list_display = (
+        "reference",
+        "source_branch",
+        "destination_branch",
+        "status",
+        "requested_by",
+        "requested_at",
+        "dispatched_at",
+        "received_at",
+    )
+    list_filter = ("status", "source_branch", "destination_branch")
+    search_fields = (
+        "reference",
+        "external_reference",
+        "source_branch__code",
+        "destination_branch__code",
+        "lines__product__sku",
+        "lines__variant__sku",
+    )
+    readonly_fields = (
+        "reference",
+        "requested_at",
+        "approved_at",
+        "dispatched_at",
+        "received_at",
+        "cancelled_at",
+        "updated_at",
+        "retry_uuid",
+        "request_fingerprint",
+    )
+
+
+@admin.register(StockTransferEvent)
+class StockTransferEventAdmin(admin.ModelAdmin):
+    list_display = (
+        "created_at",
+        "transfer",
+        "action",
+        "from_status",
+        "to_status",
+        "actor",
+    )
+    list_filter = ("action", "to_status")
+    search_fields = ("transfer__reference", "actor__email", "reference")
+    readonly_fields = ("created_at", "retry_uuid", "request_fingerprint", "details")

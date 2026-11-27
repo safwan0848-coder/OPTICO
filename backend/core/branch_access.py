@@ -158,3 +158,73 @@ def resolve_prescription_branch_for_write(user, raw_branch):
     if not branch.is_active:
         raise PermissionDenied("The selected branch is not active.")
     return branch
+
+
+def resolve_transfer_branches_for_write(user, raw_source, raw_destination):
+    """Resolve the two active branches on a transfer request.
+
+    A branch user must be involved in the transfer as either source or
+    destination; they cannot create a transfer on behalf of two other branches.
+    Head office must name both branches explicitly because it has no implicit
+    branch assignment.
+    """
+    if not user.is_authenticated:
+        raise PermissionDenied("Authentication is required.")
+
+    source_raw = "" if raw_source is None else str(raw_source).strip()
+    destination_raw = "" if raw_destination is None else str(raw_destination).strip()
+
+    if not user.can_view_all_branches:
+        assigned = Branch.objects.filter(pk=user.branch_id).first()
+        if assigned is None:
+            raise PermissionDenied("Your account has no branch assignment.")
+        if not assigned.is_active:
+            raise PermissionDenied("Your branch is not active.")
+        if source_raw.lower() == "all" or destination_raw.lower() == "all":
+            raise PermissionDenied("You may only use your assigned branch.")
+        source = _find_branch(source_raw) if source_raw else assigned
+        destination = _find_branch(destination_raw) if destination_raw else None
+        if source is None or destination is None:
+            raise NotFound("Branch not found.")
+        if assigned.pk not in (source.pk, destination.pk):
+            raise PermissionDenied(
+                "A transfer must involve your assigned branch."
+            )
+    else:
+        if (
+            not source_raw
+            or not destination_raw
+            or source_raw.lower() == "all"
+            or destination_raw.lower() == "all"
+        ):
+            raise ValidationError(
+                {
+                    "source_branch": "Select the source branch.",
+                    "destination_branch": "Select the destination branch.",
+                }
+            )
+        source = _find_branch(source_raw)
+        destination = _find_branch(destination_raw)
+        if source is None or destination is None:
+            raise NotFound("Branch not found.")
+
+    if not source.is_active or not destination.is_active:
+        raise PermissionDenied("Transfers require two active branches.")
+    if source.pk == destination.pk:
+        raise ValidationError(
+            {"destination_branch": "Choose a different destination branch."}
+        )
+    return source, destination
+
+
+def resolve_transfer_action_branch(user, branch):
+    """Ensure a transfer action is performed at the branch that owns it."""
+    if not user.is_authenticated:
+        raise PermissionDenied("Authentication is required.")
+    if user.can_view_all_branches:
+        return branch
+    if not user.branch_id or user.branch_id != branch.pk:
+        raise PermissionDenied("You may only act on a transfer at your assigned branch.")
+    if not branch.is_active:
+        raise PermissionDenied("Your branch is not active.")
+    return branch

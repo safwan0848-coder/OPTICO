@@ -16,6 +16,7 @@ from .branch_access import (
     resolve_customer_origin_branch_for_write,
     resolve_prescription_branch_for_write,
     resolve_stock_branch_for_write,
+    resolve_transfer_branches_for_write,
 )
 from .models import (
     ALLOWED_ORDER_TRANSITIONS,
@@ -36,6 +37,7 @@ from .models import (
     ORDER_SENT_TO_LAB,
     ORDER_STATUS_CHOICES,
     STOCK_ENTRY_TYPE_CHOICES,
+    TRANSFER_STATUS_CHOICES,
     Order,
     OrderLine,
     OrderStatusEvent,
@@ -46,6 +48,9 @@ from .models import (
     ProductImage,
     ProductVariant,
     StockMovement,
+    StockTransfer,
+    StockTransferEvent,
+    StockTransferLine,
     User,
     normalize_phone_number,
 )
@@ -73,6 +78,16 @@ class DuplicateCustomer(APIException):
     status_code = 409
     default_detail = "A customer with this phone number already exists."
     default_code = "duplicate_customer"
+
+
+def validate_retry_uuid(value):
+    """Normalize a UUID retry identifier used by replay-safe actions."""
+
+    text = str(value or "").strip()
+    try:
+        return str(uuid.UUID(text))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise serializers.ValidationError("Provide a UUID retry identifier.") from exc
 
 
 class PositiveWholeNumberField(serializers.IntegerField):
@@ -147,6 +162,15 @@ def current_stock_quantity(branch, product, variant):
         branch=branch, product=product, variant=variant
     ).first()
     return row.quantity_on_hand if row else 0
+
+
+def available_stock_quantity(branch, product, variant):
+    """Sellable units after subtracting stock reserved by approved transfers."""
+
+    row = BranchStock.objects.filter(
+        branch=branch, product=product, variant=variant
+    ).first()
+    return row.quantity_available if row else 0
 
 
 def stock_is_established(branch, product, variant):
@@ -1257,6 +1281,7 @@ class StockSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
     variant = ProductVariantSerializer(read_only=True)
     item_label = serializers.SerializerMethodField()
+    quantity_in_transit = serializers.SerializerMethodField()
 
     class Meta:
         model = BranchStock
@@ -1267,12 +1292,28 @@ class StockSerializer(serializers.ModelSerializer):
             "variant",
             "item_label",
             "quantity_on_hand",
+            "quantity_reserved",
+            "quantity_available",
+            "quantity_in_transit",
             "reorder_level",
             "updated_at",
         ]
 
     def get_item_label(self, obj):
         return obj.variant.sku if obj.variant_id else obj.product.sku
+
+    def get_quantity_in_transit(self, obj):
+        lines = StockTransferLine.objects.filter(
+            transfer__source_branch=obj.branch,
+            product=obj.product,
+            variant=obj.variant,
+        ).values_list(
+            "quantity_dispatched", "quantity_received", "quantity_discrepancy"
+        )
+        return sum(
+            max(0, dispatched - received - discrepancy)
+            for dispatched, received, discrepancy in lines
+        )
 
 
 class StockMovementSerializer(serializers.ModelSerializer):
@@ -1307,6 +1348,215 @@ class StockMovementSerializer(serializers.ModelSerializer):
 
     def get_entry_type_label(self, obj):
         return obj.get_entry_type_display()
+
+
+class StockTransferLineSerializer(serializers.ModelSerializer):
+    product = ProductSerializer(read_only=True)
+    variant = ProductVariantSerializer(read_only=True)
+    item = serializers.CharField(source="item_label", read_only=True)
+    quantity_outstanding = serializers.IntegerField(read_only=True)
+    has_discrepancy = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = StockTransferLine
+        fields = [
+            "id",
+            "product",
+            "variant",
+            "item",
+            "quantity_requested",
+            "quantity_approved",
+            "quantity_dispatched",
+            "quantity_received",
+            "quantity_discrepancy",
+            "quantity_outstanding",
+            "has_discrepancy",
+        ]
+
+
+class StockTransferEventSerializer(serializers.ModelSerializer):
+    actor = serializers.CharField(source="actor.email", read_only=True)
+    actor_name = serializers.CharField(source="actor.full_name", read_only=True)
+
+    class Meta:
+        model = StockTransferEvent
+        fields = [
+            "id",
+            "from_status",
+            "to_status",
+            "action",
+            "actor",
+            "actor_name",
+            "note",
+            "reference",
+            "details",
+            "created_at",
+        ]
+
+
+class StockTransferSerializer(serializers.ModelSerializer):
+    source_branch = BranchSerializer(read_only=True)
+    destination_branch = BranchSerializer(read_only=True)
+    status_label = serializers.SerializerMethodField()
+    lines = StockTransferLineSerializer(many=True, read_only=True)
+    events = StockTransferEventSerializer(many=True, read_only=True)
+    requested_by = serializers.CharField(source="requested_by.email", read_only=True)
+    approved_by = serializers.CharField(source="approved_by.email", read_only=True)
+    dispatched_by = serializers.CharField(source="dispatched_by.email", read_only=True)
+    received_by = serializers.CharField(source="received_by.email", read_only=True)
+    cancelled_by = serializers.CharField(source="cancelled_by.email", read_only=True)
+    quantity_requested = serializers.IntegerField(read_only=True)
+    quantity_approved = serializers.IntegerField(read_only=True)
+    quantity_dispatched = serializers.IntegerField(read_only=True)
+    quantity_received = serializers.IntegerField(read_only=True)
+    quantity_discrepancy = serializers.IntegerField(read_only=True)
+    quantity_in_transit = serializers.IntegerField(read_only=True)
+    has_discrepancy = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = StockTransfer
+        fields = [
+            "id",
+            "reference",
+            "source_branch",
+            "destination_branch",
+            "status",
+            "status_label",
+            "external_reference",
+            "note",
+            "quantity_requested",
+            "quantity_approved",
+            "quantity_dispatched",
+            "quantity_received",
+            "quantity_discrepancy",
+            "quantity_in_transit",
+            "has_discrepancy",
+            "lines",
+            "events",
+            "requested_by",
+            "approved_by",
+            "dispatched_by",
+            "received_by",
+            "cancelled_by",
+            "requested_at",
+            "approved_at",
+            "dispatched_at",
+            "received_at",
+            "cancelled_at",
+            "updated_at",
+        ]
+
+    def get_status_label(self, obj):
+        return obj.get_status_display()
+
+
+class StockTransferCreateSerializer(serializers.Serializer):
+    source_branch = serializers.CharField(max_length=64)
+    destination_branch = serializers.CharField(max_length=64)
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    quantity = PositiveWholeNumberField(min_value=1)
+    external_reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    retry_uuid = serializers.CharField(max_length=64)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        source, destination = resolve_transfer_branches_for_write(
+            request.user, attrs.get("source_branch"), attrs.get("destination_branch")
+        )
+        attrs["source_branch"] = source
+        attrs["destination_branch"] = destination
+        attrs["variant"] = validate_stock_item(attrs["product"], attrs.get("variant"))
+        attrs["external_reference"] = (attrs.get("external_reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        return attrs
+
+
+class StockTransferReceiptLineSerializer(serializers.Serializer):
+    line = serializers.PrimaryKeyRelatedField(queryset=StockTransferLine.objects.all())
+    received_quantity = PositiveWholeNumberField(min_value=0, default=0)
+    discrepancy_quantity = PositiveWholeNumberField(min_value=0, default=0)
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate(self, attrs):
+        if (
+            attrs.get("received_quantity", 0)
+            + attrs.get("discrepancy_quantity", 0)
+            < 1
+        ):
+            raise serializers.ValidationError(
+                "Confirm a received or discrepancy quantity greater than zero."
+            )
+        return attrs
+
+
+class StockTransferActionSerializer(serializers.Serializer):
+    retry_uuid = serializers.CharField(max_length=64)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    quantity_approved = PositiveWholeNumberField(min_value=1, required=False)
+    line = serializers.PrimaryKeyRelatedField(
+        queryset=StockTransferLine.objects.all(), required=False
+    )
+    received_quantity = PositiveWholeNumberField(min_value=0, required=False)
+    discrepancy_quantity = PositiveWholeNumberField(min_value=0, required=False)
+    lines = StockTransferReceiptLineSerializer(many=True, required=False)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        attrs["reference"] = (attrs.get("reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        direct_values = [
+            "line",
+            "received_quantity",
+            "discrepancy_quantity",
+        ]
+        has_direct = any(field in attrs for field in direct_values)
+        if has_direct:
+            if "lines" in attrs:
+                raise serializers.ValidationError(
+                    {"lines": "Use either one line or a lines array, not both."}
+                )
+            line = attrs.get("line")
+            if line is None:
+                raise serializers.ValidationError(
+                    {"line": "Select the transfer line being received."}
+                )
+            receipt = {
+                "line": line,
+                "received_quantity": attrs.get("received_quantity", 0),
+                "discrepancy_quantity": attrs.get("discrepancy_quantity", 0),
+                "note": attrs.get("note", ""),
+            }
+            receipt = StockTransferReceiptLineSerializer().validate(receipt)
+            attrs["lines"] = [receipt]
+            for field in direct_values:
+                attrs.pop(field, None)
+        return attrs
 
 
 class StockEntrySerializer(serializers.Serializer):
@@ -1580,10 +1830,12 @@ class PosQuoteSerializer(serializers.Serializer):
         ]
         stock_rows = BranchStock.objects.filter(
             branch=branch, product_id__in=product_ids
-        ).values_list("product_id", "variant_id", "quantity_on_hand")
+        ).values_list(
+            "product_id", "variant_id", "quantity_on_hand", "quantity_reserved"
+        )
         stock_map = {
-            (product_id, variant_id): quantity
-            for product_id, variant_id, quantity in stock_rows
+            (product_id, variant_id): max(0, on_hand - reserved)
+            for product_id, variant_id, on_hand, reserved in stock_rows
         }
 
         quote_lines = []

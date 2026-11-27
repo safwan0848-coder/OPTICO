@@ -19,13 +19,22 @@ ROLE_CHOICES = [
 ENTRY_OPENING = "opening_stock"
 ENTRY_RECEIVED = "stock_received"
 ENTRY_SALE = "sale_deduction"
+ENTRY_TRANSFER_OUT = "transfer_out"
+ENTRY_TRANSFER_IN = "transfer_in"
 ENTRY_TYPE_CHOICES = [
     (ENTRY_OPENING, "Opening Stock"),
     (ENTRY_RECEIVED, "Stock Received"),
     (ENTRY_SALE, "POS Sale Deduction"),
+    (ENTRY_TRANSFER_OUT, "Stock Transfer Out"),
+    (ENTRY_TRANSFER_IN, "Stock Transfer In"),
 ]
+_MANUAL_ENTRY_EXCLUSIONS = {
+    ENTRY_SALE,
+    ENTRY_TRANSFER_OUT,
+    ENTRY_TRANSFER_IN,
+}
 STOCK_ENTRY_TYPE_CHOICES = [
-    choice for choice in ENTRY_TYPE_CHOICES if choice[0] != ENTRY_SALE
+    choice for choice in ENTRY_TYPE_CHOICES if choice[0] not in _MANUAL_ENTRY_EXCLUSIONS
 ]
 
 FULFILLMENT_IN_STOCK = "in_stock"
@@ -56,6 +65,26 @@ ALLOWED_ORDER_TRANSITIONS = {
     ORDER_FITTING: {ORDER_READY},
     ORDER_READY: {ORDER_DELIVERED},
     ORDER_DELIVERED: set(),
+}
+
+TRANSFER_REQUESTED = "requested"
+TRANSFER_APPROVED = "approved"
+TRANSFER_DISPATCHED = "dispatched"
+TRANSFER_RECEIVED = "received"
+TRANSFER_CANCELLED = "cancelled"
+TRANSFER_STATUS_CHOICES = [
+    (TRANSFER_REQUESTED, "Requested"),
+    (TRANSFER_APPROVED, "Approved"),
+    (TRANSFER_DISPATCHED, "Dispatched"),
+    (TRANSFER_RECEIVED, "Received"),
+    (TRANSFER_CANCELLED, "Cancelled"),
+]
+ALLOWED_TRANSFER_TRANSITIONS = {
+    TRANSFER_REQUESTED: {TRANSFER_APPROVED, TRANSFER_CANCELLED},
+    TRANSFER_APPROVED: {TRANSFER_DISPATCHED, TRANSFER_CANCELLED},
+    TRANSFER_DISPATCHED: {TRANSFER_RECEIVED},
+    TRANSFER_RECEIVED: set(),
+    TRANSFER_CANCELLED: set(),
 }
 
 
@@ -285,6 +314,7 @@ class BranchStock(models.Model):
         related_name="variant_stock",
     )
     quantity_on_hand = models.PositiveIntegerField(default=0)
+    quantity_reserved = models.PositiveIntegerField(default=0)
     reorder_level = models.PositiveIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -303,6 +333,16 @@ class BranchStock(models.Model):
             ),
         ]
         indexes = [models.Index(fields=["branch", "product", "variant"])]
+
+    @property
+    def quantity_available(self):
+        """Units that may still be sold or newly reserved.
+
+        Approved transfers reserve source stock without reducing on-hand, so
+        every sellable-stock calculation must exclude those units.
+        """
+
+        return max(0, self.quantity_on_hand - self.quantity_reserved)
 
     def __str__(self):
         item = self.variant.sku if self.variant_id else self.product.sku
@@ -803,3 +843,198 @@ class OrderStatusEvent(models.Model):
 
     def __str__(self):
         return f"{self.order_id}: {self.from_status or '-'} -> {self.to_status}"
+
+
+class StockTransfer(models.Model):
+    """An auditable inter-branch stock movement between two active branches.
+
+    Approval reserves source stock; dispatch converts the reservation into an
+    on-hand deduction and in-transit quantity; receipt posts only the confirmed
+    quantity at the destination. Short or damaged units stay visible on lines
+    and in the event trail instead of disappearing.
+    """
+
+    reference = models.CharField(max_length=64, unique=True)
+    source_branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="transfers_out"
+    )
+    destination_branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="transfers_in"
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=TRANSFER_STATUS_CHOICES,
+        default=TRANSFER_REQUESTED,
+    )
+    external_reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    requested_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="transfers_requested"
+    )
+    approved_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="transfers_approved",
+    )
+    dispatched_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="transfers_dispatched",
+    )
+    received_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="transfers_received",
+    )
+    cancelled_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="transfers_cancelled",
+    )
+    requested_at = models.DateTimeField(auto_now_add=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    received_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        ordering = ["-requested_at", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(source_branch=models.F("destination_branch")),
+                name="transfer_source_and_destination_must_differ",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["source_branch", "status", "-requested_at"]),
+            models.Index(fields=["destination_branch", "status", "-requested_at"]),
+        ]
+
+    @property
+    def quantity_requested(self):
+        return sum(line.quantity_requested for line in self.lines.all())
+
+    @property
+    def quantity_approved(self):
+        return sum(line.quantity_approved for line in self.lines.all())
+
+    @property
+    def quantity_dispatched(self):
+        return sum(line.quantity_dispatched for line in self.lines.all())
+
+    @property
+    def quantity_received(self):
+        return sum(line.quantity_received for line in self.lines.all())
+
+    @property
+    def quantity_discrepancy(self):
+        return sum(line.quantity_discrepancy for line in self.lines.all())
+
+    @property
+    def quantity_in_transit(self):
+        return sum(line.quantity_outstanding for line in self.lines.all())
+
+    @property
+    def has_discrepancy(self):
+        return any(line.has_discrepancy for line in self.lines.all())
+
+    def __str__(self):
+        return f"{self.reference} ({self.status})"
+
+
+class StockTransferLine(models.Model):
+    """One exact catalog product or variant on a stock transfer."""
+
+    transfer = models.ForeignKey(
+        StockTransfer, on_delete=models.PROTECT, related_name="lines"
+    )
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="transfer_lines"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="transfer_lines",
+    )
+    quantity_requested = models.PositiveIntegerField()
+    quantity_approved = models.PositiveIntegerField(default=0)
+    quantity_dispatched = models.PositiveIntegerField(default=0)
+    quantity_received = models.PositiveIntegerField(default=0)
+    quantity_discrepancy = models.PositiveIntegerField(default=0)
+    stock_movement_out = models.ForeignKey(
+        StockMovement,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="transfer_out_lines",
+    )
+    receipt_movements = models.ManyToManyField(
+        StockMovement, related_name="transfer_receipt_lines", blank=True
+    )
+
+    class Meta:
+        ordering = ["transfer_id", "id"]
+
+    @property
+    def quantity_outstanding(self):
+        """Dispatched units that are neither confirmed nor formally short."""
+
+        return max(
+            0,
+            self.quantity_dispatched
+            - self.quantity_received
+            - self.quantity_discrepancy,
+        )
+
+    @property
+    def has_discrepancy(self):
+        return self.quantity_discrepancy > 0
+
+    @property
+    def item_label(self):
+        if self.variant_id:
+            return f"{self.product.name} · {self.variant.name} ({self.variant.sku})"
+        return f"{self.product.name} ({self.product.sku})"
+
+    def __str__(self):
+        return f"{self.transfer.reference}: {self.item_label}"
+
+
+class StockTransferEvent(models.Model):
+    """Replay-safe audit trail for every transfer transition."""
+
+    transfer = models.ForeignKey(
+        StockTransfer, on_delete=models.PROTECT, related_name="events"
+    )
+    from_status = models.CharField(max_length=32, blank=True, default="")
+    to_status = models.CharField(max_length=32, choices=TRANSFER_STATUS_CHOICES)
+    action = models.CharField(max_length=24)
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="transfer_events"
+    )
+    note = models.TextField(blank=True, default="")
+    reference = models.CharField(max_length=120, blank=True, default="")
+    details = models.JSONField(default=dict)
+    request_fingerprint = models.CharField(max_length=64)
+    retry_uuid = models.UUIDField(unique=True, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["transfer", "created_at"])]
+
+    def __str__(self):
+        return f"{self.transfer.reference}: {self.from_status or '-'} -> {self.to_status}"

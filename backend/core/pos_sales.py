@@ -314,7 +314,7 @@ def finalize_sale(data, actor):
                         .first()
                     )
                     stock_rows[spec_key] = row
-                    available = row.quantity_on_hand if row else 0
+                    available = row.quantity_available if row else 0
                     if available < spec["quantity"]:
                         raise StockUnavailable(
                             {

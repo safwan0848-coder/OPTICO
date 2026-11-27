@@ -69,6 +69,32 @@ urlpatterns = [
     path("stock/entries/", views.StockEntryView.as_view(), name="stock-entry"),
     path("stock/movements/", views.StockMovementHistoryView.as_view(), name="stock-movement-list"),
     path("stock/<int:pk>/", views.StockDetailView.as_view(), name="stock-detail"),
+    path("transfers/", views.StockTransferListView.as_view(), name="transfer-list"),
+    path(
+        "transfers/<int:pk>/",
+        views.StockTransferDetailView.as_view(),
+        name="transfer-detail",
+    ),
+    path(
+        "transfers/<int:pk>/approve/",
+        views.StockTransferApproveView.as_view(),
+        name="transfer-approve",
+    ),
+    path(
+        "transfers/<int:pk>/dispatch/",
+        views.StockTransferDispatchView.as_view(),
+        name="transfer-dispatch",
+    ),
+    path(
+        "transfers/<int:pk>/receive/",
+        views.StockTransferReceiveView.as_view(),
+        name="transfer-receive",
+    ),
+    path(
+        "transfers/<int:pk>/cancel/",
+        views.StockTransferCancelView.as_view(),
+        name="transfer-cancel",
+    ),
     path("products/", views.ProductListView.as_view(), name="product-list"),
     path("products/facets/", views.ProductFacetsView.as_view(), name="product-facets"),
     path(

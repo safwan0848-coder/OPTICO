@@ -57,6 +57,9 @@ export default function AppShell({ children, contentClassName = "" }) {
           <NavLink to="/stock/history" className={navClass}>
             Stock history
           </NavLink>
+          <NavLink to="/transfers" className={navClass}>
+            Stock transfers
+          </NavLink>
           <span className="app-nav-link app-nav-link-disabled">Barcode &amp; labels</span>
           <span className="app-nav-link app-nav-link-disabled">Bulk import</span>
 
@@ -120,6 +123,9 @@ export default function AppShell({ children, contentClassName = "" }) {
             )}
             <NavLink to="/stock/history" className={navClass}>
               Stock history
+            </NavLink>
+            <NavLink to="/transfers" className={navClass}>
+              Transfers
             </NavLink>
             <NavLink to="/customers" end className={navClass}>
               Customers

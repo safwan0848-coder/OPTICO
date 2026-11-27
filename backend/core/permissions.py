@@ -28,6 +28,37 @@ class CanPostStockEntry(BasePermission):
         return user.role == ROLE_MANAGER and bool(user.branch_id)
 
 
+class CanManageTransfers(BasePermission):
+    """Action-aware transfer permissions from MVP v4.
+
+    Staff at the owning branch may dispatch and confirm receipt. Shop Managers
+    may request, approve, dispatch, receive and cancel transfers involving their
+    branch. Head Office may perform every action across branches. The service
+    layer separately checks that the acting branch is the source for dispatch
+    and the destination for receipt.
+    """
+
+    message = "You are not authorized to perform this transfer action."
+
+    _ALLOWED_ROLES = {
+        "request": (ROLE_STAFF, ROLE_MANAGER),
+        "approve": (ROLE_MANAGER,),
+        "dispatch": (ROLE_STAFF, ROLE_MANAGER),
+        "receive": (ROLE_STAFF, ROLE_MANAGER),
+        "cancel": (ROLE_STAFF, ROLE_MANAGER),
+    }
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.can_view_all_branches:
+            return True
+        action = getattr(view, "transfer_action", "request")
+        roles = self._ALLOWED_ROLES.get(action, ())
+        return user.role in roles and bool(user.branch_id)
+
+
 class CanManageCustomers(BasePermission):
     """Assigned branch staff/managers register and edit shared customers.
 

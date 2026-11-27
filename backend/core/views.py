@@ -22,17 +22,20 @@ from .models import (
     ORDER_RECEIVED,
     ORDER_STATUS_CHOICES,
     STOCK_ENTRY_TYPE_CHOICES,
+    TRANSFER_STATUS_CHOICES,
     Order,
     Prescription,
     Product,
     ProductVariant,
     PosInvoice,
     StockMovement,
+    StockTransfer,
     User,
     normalize_phone_number,
 )
 from .permissions import (
     CanManageCustomers,
+    CanManageTransfers,
     CanPostStockEntry,
     CanReadPrescriptions,
     CanRecordPrescriptions,
@@ -53,6 +56,10 @@ from .serializers import (
     PosQuoteSerializer,
     PosFinalizeSerializer,
     PosBalanceCollectionSerializer,
+    StockTransferActionSerializer,
+    StockTransferCreateSerializer,
+    StockTransferSerializer,
+    available_stock_quantity,
     current_stock_quantity,
     stock_is_established,
     validate_stock_item,
@@ -62,6 +69,13 @@ from .serializers import (
     UserSerializer,
 )
 from .order_service import deliver_order, transition_order
+from .transfer_service import (
+    approve_transfer,
+    cancel_transfer,
+    create_transfer,
+    dispatch_transfer,
+    receive_transfer,
+)
 from .pos_sales import (
     collect_invoice_balance,
     finalize_sale,
@@ -378,6 +392,8 @@ class StockItemLookupView(APIView):
                 item["legacy_stock"] = {
                     "stock_id": legacy.pk,
                     "quantity_on_hand": legacy.quantity_on_hand,
+                    "quantity_reserved": legacy.quantity_reserved,
+                    "current_quantity": legacy.quantity_available,
                     "selectable": not has_variants,
                     "note": (
                         "Unassigned product-level stock; not selectable for a variant."
@@ -390,7 +406,7 @@ class StockItemLookupView(APIView):
                     {
                         **variant_summary(
                             variant,
-                            variant_rows.get(variant.pk).quantity_on_hand
+                            variant_rows.get(variant.pk).quantity_available
                             if variant.pk in variant_rows
                             else 0,
                         ),
@@ -402,7 +418,7 @@ class StockItemLookupView(APIView):
                 item["product_item"] = {
                     "variant": None,
                     "current_quantity": (
-                        legacy.quantity_on_hand if legacy is not None else 0
+                        legacy.quantity_available if legacy is not None else 0
                     ),
                 }
             results.append(item)
@@ -460,6 +476,18 @@ class StockBalanceView(APIView):
                     for value, label in STOCK_ENTRY_TYPE_CHOICES
                 ],
                 "current_quantity": current,
+                "quantity_on_hand": current,
+                "quantity_reserved": (
+                    BranchStock.objects.filter(
+                        branch=branch, product=product, variant=variant
+                    )
+                    .values_list("quantity_reserved", flat=True)
+                    .first()
+                    or 0
+                ),
+                "quantity_available": available_stock_quantity(
+                    branch, product, variant
+                ),
                 "quantity": quantity,
                 "proposed_balance": current + quantity,
                 "opening_stock_allowed": not stock_is_established(
@@ -758,6 +786,143 @@ class StockMovementHistoryView(generics.ListAPIView):
                 | Q(note__icontains=query)
             )
         return queryset.order_by("-posted_at", "-id")
+
+
+def transfer_queryset_for(user, raw_branch=None):
+    """Scope transfer visibility to branches the caller is assigned to."""
+
+    scope, branch_id = resolve_branch_filter(user, raw_branch)
+    queryset = StockTransfer.objects.select_related(
+        "source_branch",
+        "destination_branch",
+        "requested_by",
+        "approved_by",
+        "dispatched_by",
+        "received_by",
+        "cancelled_by",
+    ).prefetch_related(
+        "lines__product",
+        "lines__variant",
+        "lines__receipt_movements",
+        "events__actor",
+    )
+    if scope == "single":
+        queryset = queryset.filter(
+            Q(source_branch_id=branch_id) | Q(destination_branch_id=branch_id)
+        )
+    return queryset
+
+
+class StockTransferListView(generics.ListCreateAPIView):
+    """Branch-scoped transfer queue and request creation."""
+
+    serializer_class = StockTransferSerializer
+    transfer_action = "request"
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanManageTransfers()]
+        return [IsAuthenticated()]
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return StockTransferCreateSerializer
+        return StockTransferSerializer
+
+    def get_queryset(self):
+        params = self.request.query_params
+        queryset = transfer_queryset_for(
+            self.request.user, params.get("branch")
+        )
+        status_value = (params.get("status") or "").strip()
+        if status_value:
+            if status_value not in dict(TRANSFER_STATUS_CHOICES):
+                raise ValidationError({"status": "Unknown transfer status."})
+            queryset = queryset.filter(status=status_value)
+
+        direction = (params.get("direction") or "").strip().lower()
+        if direction == "outgoing":
+            queryset = queryset.filter(source_branch_id=self.request.user.branch_id)
+        elif direction == "incoming":
+            queryset = queryset.filter(
+                destination_branch_id=self.request.user.branch_id
+            )
+
+        product_id = parse_positive_id(params.get("product"), "product")
+        if product_id is not None:
+            queryset = queryset.filter(lines__product_id=product_id)
+
+        query = (params.get("q") or "").strip()
+        if query:
+            queryset = queryset.filter(
+                Q(reference__icontains=query)
+                | Q(external_reference__icontains=query)
+                | Q(lines__product__sku__icontains=query)
+                | Q(lines__variant__sku__icontains=query)
+            )
+        return queryset.distinct().order_by("-requested_at", "-id")
+
+    def create(self, request, *args, **kwargs):
+        serializer = StockTransferCreateSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        transfer, replayed = create_transfer(serializer.validated_data, request.user)
+        payload = dict(StockTransferSerializer(transfer).data)
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+class StockTransferDetailView(generics.RetrieveAPIView):
+    serializer_class = StockTransferSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return transfer_queryset_for(self.request.user)
+
+
+class StockTransferActionView(APIView):
+    """Shared action handler for transfer state transitions."""
+
+    permission_classes = [IsAuthenticated, CanManageTransfers]
+    transfer_action = None
+    action_service = None
+
+    def post(self, request, pk):
+        serializer = StockTransferActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        transfer, replayed = self.action_service(
+            pk, serializer.validated_data, request.user
+        )
+        payload = dict(StockTransferSerializer(transfer).data)
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+class StockTransferApproveView(StockTransferActionView):
+    transfer_action = "approve"
+    action_service = staticmethod(approve_transfer)
+
+
+class StockTransferDispatchView(StockTransferActionView):
+    transfer_action = "dispatch"
+    action_service = staticmethod(dispatch_transfer)
+
+
+class StockTransferReceiveView(StockTransferActionView):
+    transfer_action = "receive"
+    action_service = staticmethod(receive_transfer)
+
+
+class StockTransferCancelView(StockTransferActionView):
+    transfer_action = "cancel"
+    action_service = staticmethod(cancel_transfer)
 
 
 def product_queryset_for(user):

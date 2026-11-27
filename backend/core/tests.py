@@ -40,6 +40,9 @@ from .models import (
     ProductImage,
     ProductVariant,
     StockMovement,
+    StockTransfer,
+    StockTransferEvent,
+    StockTransferLine,
     User,
     ROLE_MANAGER,
     ROLE_STAFF,
@@ -3322,3 +3325,412 @@ class OrderFulfillmentApiTests(APITestCase):
         self.client.force_authenticate(user=self.other_staff)
         hidden = self.client.get(f"/api/orders/{order.pk}/")
         self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class StockTransferApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="TRFA", name="Transfer Branch A")
+        cls.branch_b = Branch.objects.create(code="TRFB", name="Transfer Branch B")
+        cls.branch_c = Branch.objects.create(code="TRFC", name="Transfer Branch C")
+
+        cls.product = Product.objects.create(
+            sku="XFER-API-01",
+            barcode="XFER-API-BAR-01",
+            name="Transfer QA Frame",
+            sell_price=Decimal("100.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        cls.stock_a = BranchStock.objects.create(
+            branch=cls.branch_a, product=cls.product, quantity_on_hand=10
+        )
+        cls.stock_b = BranchStock.objects.create(
+            branch=cls.branch_b, product=cls.product, quantity_on_hand=2
+        )
+
+        cls.staff_a = User.objects.create_user(
+            "transfer.staff.a@optico.local",
+            "Transfer@12345",
+            full_name="Transfer Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.staff_b = User.objects.create_user(
+            "transfer.staff.b@optico.local",
+            "Transfer@12345",
+            full_name="Transfer Staff B",
+            role=ROLE_STAFF,
+            branch=cls.branch_b,
+        )
+        cls.manager_a = User.objects.create_user(
+            "transfer.manager.a@optico.local",
+            "Transfer@12345",
+            full_name="Transfer Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.staff_c = User.objects.create_user(
+            "transfer.staff.c@optico.local",
+            "Transfer@12345",
+            full_name="Transfer Staff C",
+            role=ROLE_STAFF,
+            branch=cls.branch_c,
+        )
+        cls.admin = User.objects.create_superuser(
+            "transfer.admin@optico.local",
+            "Transfer@12345",
+            full_name="Transfer Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.customer = Customer.objects.create(
+            name="Transfer POS Customer",
+            phone="9000000201",
+            originating_branch=cls.branch_b,
+            created_by=cls.staff_b,
+            updated_by=cls.staff_b,
+        )
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    def request_payload(self, **overrides):
+        payload = {
+            "source_branch": "TRFA",
+            "destination_branch": "TRFB",
+            "product": self.product.pk,
+            "quantity": 3,
+            "external_reference": "SUPPLIER-REQ-1",
+            "note": "Synthetic transfer request",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def create_transfer(self, **overrides):
+        return self.client.post(
+            "/api/transfers/", self.request_payload(**overrides), format="json"
+        )
+
+    def action(self, url_name, transfer, **overrides):
+        payload = {"retry_uuid": str(uuid.uuid4())}
+        payload.update(overrides)
+        return self.client.post(
+            f"/api/transfers/{transfer.pk}/{url_name}/", payload, format="json"
+        )
+
+    def line_for(self, transfer):
+        return StockTransferLine.objects.get(transfer=transfer)
+
+    def refresh_stocks(self):
+        self.stock_a.refresh_from_db()
+        self.stock_b.refresh_from_db()
+        return self.stock_a.quantity_on_hand, self.stock_b.quantity_on_hand
+
+    def prepare_dispatched(self):
+        self.authenticate(self.manager_a)
+        created = self.create_transfer()
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        transfer = StockTransfer.objects.get(pk=created.data["id"])
+        approved = self.action(
+            "approve", transfer, quantity_approved=3
+        )
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+        dispatched = self.action("dispatch", transfer)
+        self.assertEqual(
+            dispatched.status_code, status.HTTP_201_CREATED, dispatched.data
+        )
+        transfer.refresh_from_db()
+        return transfer
+
+    def test_requested_approved_dispatched_and_full_receipt_moves_three_units(self):
+        self.authenticate(self.manager_a)
+        created = self.create_transfer()
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(created.data["status"], "requested")
+        transfer = StockTransfer.objects.get(pk=created.data["id"])
+
+        self.authenticate(self.staff_a)
+        forbidden_approval = self.action("approve", transfer)
+        self.assertEqual(forbidden_approval.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.manager_a)
+        approved = self.action("approve", transfer, quantity_approved=3)
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(self.stock_a.quantity_reserved, 3)
+        self.assertEqual(self.stock_a.quantity_available, 7)
+
+        dispatch_key = str(uuid.uuid4())
+        self.authenticate(self.staff_a)
+        dispatched = self.action(
+            "dispatch", transfer, reference="TRF-DISPATCH-1", retry_uuid=dispatch_key
+        )
+        self.assertEqual(dispatched.status_code, status.HTTP_201_CREATED, dispatched.data)
+        self.assertEqual(self.refresh_stocks(), (7, 2))
+        transfer.refresh_from_db()
+        self.assertEqual(transfer.status, "dispatched")
+        self.assertEqual(transfer.quantity_in_transit, 3)
+        self.assertEqual(self.stock_a.quantity_reserved, 0)
+        self.assertTrue(
+            StockMovement.objects.filter(
+                branch=self.branch_a,
+                entry_type="transfer_out",
+                quantity_removed=3,
+                balance_after=7,
+            ).exists()
+        )
+
+        retry = self.action(
+            "dispatch", transfer, reference="TRF-DISPATCH-1", retry_uuid=dispatch_key
+        )
+        self.assertEqual(retry.status_code, status.HTTP_200_OK, retry.data)
+        self.assertTrue(retry.data["replayed"])
+        self.assertEqual(self.refresh_stocks(), (7, 2))
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="transfer_out").count(), 1
+        )
+
+        self.authenticate(self.staff_b)
+        line = self.line_for(transfer)
+        first_receipt = self.action(
+            "receive", transfer, line=line.pk, received_quantity=2
+        )
+        self.assertEqual(
+            first_receipt.status_code, status.HTTP_201_CREATED, first_receipt.data
+        )
+        self.assertEqual(self.refresh_stocks(), (7, 4))
+        transfer.refresh_from_db()
+        self.assertEqual(transfer.status, "dispatched")
+        self.assertEqual(transfer.quantity_in_transit, 1)
+
+        final_receipt = self.action(
+            "receive", transfer, line=line.pk, received_quantity=1
+        )
+        self.assertEqual(
+            final_receipt.status_code, status.HTTP_201_CREATED, final_receipt.data
+        )
+        self.assertEqual(self.refresh_stocks(), (7, 5))
+        transfer.refresh_from_db()
+        self.assertEqual(transfer.status, "received")
+        self.assertEqual(transfer.quantity_in_transit, 0)
+        self.assertEqual(transfer.quantity_received, 3)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="transfer_in").count(), 2
+        )
+        self.assertFalse(StockMovement.objects.filter(entry_type="sale_deduction").exists())
+
+    def test_partial_receipt_keeps_discrepancy_visible(self):
+        transfer = self.prepare_dispatched()
+        line = self.line_for(transfer)
+        self.authenticate(self.staff_b)
+
+        partial = self.action(
+            "receive",
+            transfer,
+            lines=[
+                {
+                    "line": line.pk,
+                    "received_quantity": 1,
+                    "discrepancy_quantity": 1,
+                    "note": "One unit damaged in transit",
+                }
+            ],
+        )
+        self.assertEqual(partial.status_code, status.HTTP_201_CREATED, partial.data)
+        self.assertEqual(transfer.pk, partial.data["id"])
+        self.assertEqual(self.refresh_stocks(), (7, 3))
+        line.refresh_from_db()
+        transfer.refresh_from_db()
+        self.assertEqual(line.quantity_received, 1)
+        self.assertEqual(line.quantity_discrepancy, 1)
+        self.assertEqual(line.quantity_outstanding, 1)
+        self.assertTrue(line.has_discrepancy)
+        self.assertEqual(transfer.status, "dispatched")
+
+        remainder = self.action(
+            "receive", transfer, line=line.pk, received_quantity=1
+        )
+        self.assertEqual(remainder.status_code, status.HTTP_201_CREATED, remainder.data)
+        self.assertEqual(self.refresh_stocks(), (7, 4))
+        transfer.refresh_from_db()
+        self.assertEqual(transfer.status, "received")
+        self.assertEqual(transfer.quantity_discrepancy, 1)
+        self.assertEqual(transfer.quantity_in_transit, 0)
+        event = (
+            StockTransferEvent.objects.filter(transfer=transfer, action="receive")
+            .order_by("id")
+            .first()
+        )
+        self.assertIsNotNone(event)
+        self.assertEqual(
+            event.details["lines"][0]["discrepancy_quantity"], 1
+        )
+
+    def test_receipt_retry_is_safe_and_changed_payload_conflicts(self):
+        transfer = self.prepare_dispatched()
+        self.authenticate(self.staff_b)
+        line = self.line_for(transfer)
+        payload = {
+            "retry_uuid": str(uuid.uuid4()),
+            "line": line.pk,
+            "received_quantity": 3,
+        }
+        first = self.client.post(
+            f"/api/transfers/{transfer.pk}/receive/", payload, format="json"
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        retry = self.client.post(
+            f"/api/transfers/{transfer.pk}/receive/", payload, format="json"
+        )
+        self.assertEqual(retry.status_code, status.HTTP_200_OK, retry.data)
+        self.assertTrue(retry.data["replayed"])
+        self.assertEqual(self.refresh_stocks(), (7, 5))
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="transfer_in").count(), 1
+        )
+
+        changed = dict(payload)
+        changed["received_quantity"] = 2
+        conflict = self.client.post(
+            f"/api/transfers/{transfer.pk}/receive/", changed, format="json"
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.assertEqual(self.refresh_stocks(), (7, 5))
+
+    def test_cancellation_before_dispatch_releases_reservation(self):
+        self.authenticate(self.manager_a)
+        created = self.create_transfer()
+        transfer = StockTransfer.objects.get(pk=created.data["id"])
+        approved = self.action("approve", transfer, quantity_approved=3)
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_reserved, 3)
+
+        cancel_key = str(uuid.uuid4())
+        self.authenticate(self.staff_a)
+        cancelled = self.action("cancel", transfer, retry_uuid=cancel_key)
+        self.assertEqual(cancelled.status_code, status.HTTP_201_CREATED, cancelled.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(self.stock_a.quantity_reserved, 3 - 3)
+        transfer.refresh_from_db()
+        self.assertEqual(transfer.status, "cancelled")
+
+        replay = self.action("cancel", transfer, retry_uuid=cancel_key)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_reserved, 0)
+
+        blocked = self.action("dispatch", transfer)
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST, blocked.data)
+
+    def test_unauthorized_roles_branches_and_head_office_are_enforced(self):
+        self.authenticate(self.manager_a)
+        created = self.create_transfer()
+        transfer = StockTransfer.objects.get(pk=created.data["id"])
+
+        self.authenticate(self.staff_a)
+        self.assertEqual(
+            self.action("approve", transfer).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.authenticate(self.manager_a)
+        approved = self.action("approve", transfer)
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+
+        self.authenticate(self.staff_b)
+        wrong_dispatch = self.action("dispatch", transfer)
+        self.assertEqual(wrong_dispatch.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.staff_a)
+        wrong_receipt = self.action(
+            "receive", transfer, line=self.line_for(transfer).pk, received_quantity=1
+        )
+        self.assertEqual(wrong_receipt.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.staff_c)
+        third_party = self.create_transfer()
+        self.assertEqual(third_party.status_code, status.HTTP_403_FORBIDDEN)
+        hidden = self.client.get(f"/api/transfers/{transfer.pk}/")
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.authenticate(self.admin)
+        missing_branches = self.create_transfer(
+            source_branch="", destination_branch=""
+        )
+        self.assertEqual(
+            missing_branches.status_code, status.HTTP_400_BAD_REQUEST
+        )
+        head_office = self.create_transfer()
+        self.assertEqual(
+            head_office.status_code, status.HTTP_201_CREATED, head_office.data
+        )
+
+    def test_create_retry_conflict_and_invalid_retry_uuid(self):
+        self.authenticate(self.manager_a)
+        payload = self.request_payload()
+        first = self.client.post("/api/transfers/", payload, format="json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        replay = self.client.post("/api/transfers/", payload, format="json")
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(StockTransfer.objects.count(), 1)
+
+        changed = dict(payload)
+        changed["quantity"] = 4
+        conflict = self.client.post("/api/transfers/", changed, format="json")
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.assertEqual(StockTransfer.objects.count(), 1)
+
+        invalid = self.create_transfer(retry_uuid="not-a-uuid")
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_approved_reservation_is_not_sellable_at_pos(self):
+        self.authenticate(self.manager_a)
+        created = self.create_transfer()
+        transfer = StockTransfer.objects.get(pk=created.data["id"])
+        approved = self.action("approve", transfer, quantity_approved=3)
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+
+        self.authenticate(self.staff_a)
+        quote = self.client.post(
+            "/api/pos/quote/",
+            {"customer": self.customer.pk, "lines": [{"product": self.product.pk, "quantity": 8}]},
+            format="json",
+        )
+        self.assertEqual(quote.status_code, status.HTTP_200_OK, quote.data)
+        self.assertEqual(quote.data["lines"][0]["available_quantity"], 7)
+        self.assertFalse(quote.data["lines"][0]["sufficient"])
+
+        sale = self.client.post(
+            "/api/pos/finalize/",
+            {
+                "customer": self.customer.pk,
+                "sales_executive": self.manager_a.pk,
+                "lines": [{"product": self.product.pk, "quantity": 8}],
+                "payments": [{"method": "cash", "amount": "800.00"}],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(sale.status_code, status.HTTP_409_CONFLICT, sale.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(self.stock_a.quantity_reserved, 3)
+        self.assertEqual(PosInvoice.objects.count(), 0)
+
+        self.authenticate(self.manager_a)
+        balance = self.client.get(
+            "/api/stock/balance/",
+            {"branch": "TRFA", "product": self.product.pk},
+            format="json",
+        )
+        self.assertEqual(balance.status_code, status.HTTP_200_OK, balance.data)
+        self.assertEqual(balance.data["current_quantity"], 10)
+        self.assertEqual(balance.data["quantity_reserved"], 3)
+        self.assertEqual(balance.data["quantity_available"], 7)
+        entry_types = {item["value"] for item in balance.data["entry_types"]}
+        self.assertNotIn("transfer_out", entry_types)
+        self.assertNotIn("transfer_in", entry_types)

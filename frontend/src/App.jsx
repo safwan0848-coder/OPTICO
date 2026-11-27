@@ -17,6 +17,9 @@ import OrderDetailsPage from "./pages/OrderDetails";
 import StockPage from "./pages/Stock";
 import StockEntryPage from "./pages/StockEntry";
 import StockHistoryPage from "./pages/StockHistory";
+import StockTransfersPage from "./pages/StockTransfers";
+import StockTransferFormPage from "./pages/StockTransferForm";
+import StockTransferDetailsPage from "./pages/StockTransferDetails";
 import BranchesPage from "./pages/Branches";
 import BranchFormPage from "./pages/BranchForm";
 
@@ -116,6 +119,18 @@ function AppRoutes() {
         <Route
           path="/stock/history"
           element={protect(<StockHistoryPage />)}
+        />
+        <Route
+          path="/transfers"
+          element={protect(<StockTransfersPage />)}
+        />
+        <Route
+          path="/transfers/new"
+          element={protect(<StockTransferFormPage />)}
+        />
+        <Route
+          path="/transfers/:id"
+          element={protect(<StockTransferDetailsPage />)}
         />
         <Route
           path="/settings/branches"
