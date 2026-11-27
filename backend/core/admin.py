@@ -5,6 +5,7 @@ from .models import (
     Branch,
     BranchStock,
     Customer,
+    Prescription,
     Product,
     ProductImage,
     ProductVariant,
@@ -59,6 +60,22 @@ class CustomerAdmin(admin.ModelAdmin):
     search_fields = ("name", "phone", "email")
     list_filter = ("originating_branch", "is_active")
     readonly_fields = ("created_at", "updated_at", "created_by", "updated_by")
+
+
+@admin.register(Prescription)
+class PrescriptionAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "customer",
+        "branch",
+        "prescription_date",
+        "source",
+        "created_by",
+        "supersedes",
+    )
+    list_filter = ("branch", "source", "prescription_date")
+    search_fields = ("customer__name", "customer__phone", "notes")
+    readonly_fields = ("created_by", "created_at", "updated_at")
 
 
 @admin.register(Product)

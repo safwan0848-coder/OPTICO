@@ -5,6 +5,8 @@ import CustomerDetailsPage from "./pages/CustomerDetails";
 import CustomerFormPage from "./pages/CustomerForm";
 import CustomersPage from "./pages/Customers";
 import LoginPage from "./pages/Login";
+import PrescriptionDetailsPage from "./pages/PrescriptionDetails";
+import PrescriptionFormPage from "./pages/PrescriptionForm";
 import ProductFormPage from "./pages/ProductForm";
 import ProductDetailsPage from "./pages/ProductDetails";
 import StockPage from "./pages/Stock";
@@ -111,6 +113,30 @@ export default function App() {
           element={
             <ProtectedRoute>
               <CustomerFormPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customers/:customerId/prescriptions/new"
+          element={
+            <ProtectedRoute>
+              <PrescriptionFormPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/prescriptions/:id"
+          element={
+            <ProtectedRoute>
+              <PrescriptionDetailsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customers/:customerId/prescriptions/:prescriptionId/correct"
+          element={
+            <ProtectedRoute>
+              <PrescriptionFormPage />
             </ProtectedRoute>
           }
         />

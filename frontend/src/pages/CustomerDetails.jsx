@@ -11,6 +11,13 @@ import {
   handleUnauthorized,
   readApiError,
 } from "../customerHelpers";
+import {
+  correctionStatus,
+  correctionStatusKind,
+  formatPrescriptionDate,
+  getPrescriptionCapabilities,
+  prescriptionSourceLabel,
+} from "../prescriptionHelpers";
 
 function initials(name) {
   return String(name || "?")
@@ -30,12 +37,166 @@ function DetailItem({ label, children, mono = false }) {
   );
 }
 
+function CorrectionStatus({ row, rows }) {
+  return (
+    <span className={`rx-status rx-status-${correctionStatusKind(row, rows)}`}>
+      {correctionStatus(row, rows)}
+    </span>
+  );
+}
+
+function PrescriptionHistoryPanel({ customerId, rows, loading, error, canView, canRecord, onRetry }) {
+  const recordAction = canRecord ? (
+    <Link className="customer-primary" to={`/customers/${customerId}/prescriptions/new`}>
+      Record external prescription
+    </Link>
+  ) : null;
+
+  return (
+    <section className="customer-panel rx-history-panel">
+      <div className="rx-history-head">
+        <div>
+          <h2>Historical prescription records</h2>
+          <p>
+            Archival ledger of saved optical versions. Open a record to review its values or
+            record a correction.
+          </p>
+        </div>
+        {canView && canRecord && recordAction}
+      </div>
+
+      {!canView ? (
+        <div className="rx-history-state" role="status">
+          <span className="customer-empty-icon" aria-hidden="true">⌁</span>
+          <h3>History is not available for your account</h3>
+          <p>
+            Reading prescriptions requires the explicit <code>core.view_prescription</code>{" "}
+            permission. This profile does not contain optical values.
+          </p>
+        </div>
+      ) : loading ? (
+        <div className="customer-loading rx-history-loading" role="status">
+          Loading prescription history…
+        </div>
+      ) : error ? (
+        <div className="customer-alert" role="alert">
+          <span>{error}</span>
+          <button className="customer-alert-retry" type="button" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      ) : rows.length === 0 ? (
+        <div className="rx-history-state" role="status">
+          <span className="customer-empty-icon" aria-hidden="true">◎</span>
+          <h3>No prescriptions recorded</h3>
+          <p>
+            An externally supplied prescription can be recorded against this customer when
+            optical recording permission is available.
+          </p>
+          {recordAction}
+        </div>
+      ) : (
+        <>
+          <div className="rx-history-table-scroll">
+            <table className="rx-history-table">
+              <thead>
+                <tr>
+                  <th scope="col">Reference</th>
+                  <th scope="col">Date</th>
+                  <th scope="col">Source</th>
+                  <th scope="col">Branch</th>
+                  <th scope="col">Correction status</th>
+                  <th scope="col"><span className="sr-only">Actions</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="customer-mono">
+                      <Link to={`/prescriptions/${row.id}`}>{row.reference}</Link>
+                    </td>
+                    <td>{formatPrescriptionDate(row.prescription_date)}</td>
+                    <td>{prescriptionSourceLabel(row.source)}</td>
+                    <td>
+                      {row.branch_name ? `${row.branch_name} (${row.branch_code})` : row.branch_code}
+                    </td>
+                    <td><CorrectionStatus row={row} rows={rows} /></td>
+                    <td className="rx-history-actions">
+                      <Link className="customer-link" to={`/prescriptions/${row.id}`}>
+                        View
+                      </Link>
+                      {canRecord && (
+                        <Link
+                          className="customer-link"
+                          to={`/customers/${customerId}/prescriptions/${row.id}/correct`}
+                        >
+                          Correct
+                        </Link>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="rx-history-card-list">
+            {rows.map((row) => (
+              <article className="rx-history-card" key={row.id}>
+                <div className="rx-history-card-head">
+                  <Link className="customer-mono" to={`/prescriptions/${row.id}`}>
+                    {row.reference}
+                  </Link>
+                  <CorrectionStatus row={row} rows={rows} />
+                </div>
+                <dl>
+                  <div>
+                    <dt>Date</dt>
+                    <dd>{formatPrescriptionDate(row.prescription_date)}</dd>
+                  </div>
+                  <div>
+                    <dt>Source</dt>
+                    <dd>{prescriptionSourceLabel(row.source)}</dd>
+                  </div>
+                  <div>
+                    <dt>Branch</dt>
+                    <dd>
+                      {row.branch_name ? `${row.branch_name} (${row.branch_code})` : row.branch_code}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="rx-history-card-actions">
+                  <Link className="customer-link" to={`/prescriptions/${row.id}`}>View details</Link>
+                  {canRecord && (
+                    <Link
+                      className="customer-link"
+                      to={`/customers/${customerId}/prescriptions/${row.id}/correct`}
+                    >
+                      Record correction
+                    </Link>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        </>
+      )}
+
+      <p className="customer-footnote">
+        Optical measurements are kept out of the general customer profile response and are
+        loaded only through the authorized prescription endpoint.
+      </p>
+    </section>
+  );
+}
+
 export default function CustomerDetailsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
   const user = useMemo(() => getStoredUser(), []);
   const capabilities = getCustomerCapabilities(user);
+  const prescriptionCapabilities = getPrescriptionCapabilities(user);
 
   const [customer, setCustomer] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -43,6 +204,10 @@ export default function CustomerDetailsPage() {
   const [notFound, setNotFound] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [flash, setFlash] = useState(location.state?.flash || "");
+  const [history, setHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(prescriptionCapabilities.canView);
+  const [historyError, setHistoryError] = useState("");
+  const [historyReloadKey, setHistoryReloadKey] = useState(0);
 
   const loadCustomer = useCallback(async () => {
     setLoading(true);
@@ -69,8 +234,37 @@ export default function CustomerDetailsPage() {
   }, [loadCustomer, reloadKey]);
 
   useEffect(() => {
+    if (!prescriptionCapabilities.canView) return undefined;
+    let active = true;
+    setHistoryLoading(true);
+    setHistoryError("");
+    api
+      .get("/prescriptions/", { params: { customer: id } })
+      .then(({ data }) => {
+        if (active) setHistory(Array.isArray(data) ? data : []);
+      })
+      .catch((err) => {
+        if (!active || handleUnauthorized(err, navigate)) return;
+        setHistoryError(
+          err?.response?.status === 403
+            ? readApiError(err, "You are not authorized to read this prescription history.")
+            : readApiError(err, "Unable to load prescription history."),
+        );
+      })
+      .finally(() => {
+        if (active) setHistoryLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [id, navigate, prescriptionCapabilities.canView, historyReloadKey]);
+
+  useEffect(() => {
     if (!location.state?.flash) return;
     setFlash(location.state.flash);
+    if (location.state.prescriptionSaved) {
+      setHistoryReloadKey((key) => key + 1);
+    }
     navigate(location.pathname, { replace: true, state: null });
   }, [location.pathname, location.state, navigate]);
 
@@ -206,6 +400,16 @@ export default function CustomerDetailsPage() {
               </div>
             </dl>
           </section>
+
+          <PrescriptionHistoryPanel
+            customerId={customer.id}
+            rows={history}
+            loading={historyLoading}
+            error={historyError}
+            canView={prescriptionCapabilities.canView}
+            canRecord={prescriptionCapabilities.canRecord}
+            onRetry={() => setHistoryReloadKey((key) => key + 1)}
+          />
 
           <section className="customer-panel">
             <div className="customer-panel-head">

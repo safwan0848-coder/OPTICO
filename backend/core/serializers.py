@@ -14,6 +14,7 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from .branch_access import (
     resolve_customer_origin_branch_for_write,
+    resolve_prescription_branch_for_write,
     resolve_stock_branch_for_write,
 )
 from .models import (
@@ -23,6 +24,7 @@ from .models import (
     ENTRY_OPENING,
     ENTRY_RECEIVED,
     ENTRY_TYPE_CHOICES,
+    Prescription,
     Product,
     ProductImage,
     ProductVariant,
@@ -30,6 +32,7 @@ from .models import (
     User,
     normalize_phone_number,
 )
+from .permissions import has_explicit_prescription_permission
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +71,24 @@ class PositiveWholeNumberField(serializers.IntegerField):
                 self.fail("invalid")
             data = int(data)
         return super().to_internal_value(data)
+
+
+class BlankAsNullDecimalField(serializers.DecimalField):
+    """Optional decimal that keeps blank input null and zero input as zero."""
+
+    def validate_empty_values(self, data):
+        if data == "":
+            data = None
+        return super().validate_empty_values(data)
+
+
+class BlankAsNullIntegerField(serializers.IntegerField):
+    """Optional integer that keeps blank input null and zero input as zero."""
+
+    def validate_empty_values(self, data):
+        if data == "":
+            data = None
+        return super().validate_empty_values(data)
 
 
 def validate_stock_item(product, variant):
@@ -849,6 +870,8 @@ class ProductVariantSerializer(serializers.ModelSerializer):
 class UserSerializer(serializers.ModelSerializer):
     branch = BranchSerializer(read_only=True)
     role_label = serializers.SerializerMethodField()
+    can_view_prescriptions = serializers.SerializerMethodField()
+    can_record_prescriptions = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -861,10 +884,18 @@ class UserSerializer(serializers.ModelSerializer):
             "branch",
             "is_staff",
             "is_superuser",
+            "can_view_prescriptions",
+            "can_record_prescriptions",
         ]
 
     def get_role_label(self, obj):
         return obj.get_role_display()
+
+    def get_can_view_prescriptions(self, obj):
+        return has_explicit_prescription_permission(obj, "view_prescription")
+
+    def get_can_record_prescriptions(self, obj):
+        return has_explicit_prescription_permission(obj, "add_prescription")
 
 
 def customer_match_summary(customer):
@@ -992,6 +1023,157 @@ class CustomerDuplicateCheckSerializer(serializers.Serializer):
     def validate_phone(self, value):
         digits = normalize_phone_number(value)
         return digits
+
+
+class PrescriptionSerializer(serializers.ModelSerializer):
+    """Read/write contract for the dedicated prescription endpoints.
+
+    Optical values are deliberately absent from the customer serializers.
+    All writes create a new immutable version; corrections point to the prior
+    version through ``supersedes``.
+    """
+
+    reference = serializers.SerializerMethodField()
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    branch = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    branch_code = serializers.CharField(source="branch.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    supersedes_reference = serializers.SerializerMethodField()
+    created_by = serializers.CharField(source="created_by.email", read_only=True)
+
+    customer = serializers.PrimaryKeyRelatedField(queryset=Customer.objects.all())
+    source = serializers.ChoiceField(
+        choices=Prescription.SOURCE_CHOICES,
+        required=False,
+        default=Prescription.SOURCE_EXTERNAL,
+    )
+    supersedes = serializers.PrimaryKeyRelatedField(
+        queryset=Prescription.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+
+    od_sph = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True
+    )
+    od_cyl = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True
+    )
+    od_axis = BlankAsNullIntegerField(
+        required=False, allow_null=True, min_value=0, max_value=180
+    )
+    od_add = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True
+    )
+    os_sph = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True
+    )
+    os_cyl = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True
+    )
+    os_axis = BlankAsNullIntegerField(
+        required=False, allow_null=True, min_value=0, max_value=180
+    )
+    os_add = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True
+    )
+    pd = BlankAsNullDecimalField(
+        max_digits=5, decimal_places=1, required=False, allow_null=True
+    )
+
+    class Meta:
+        model = Prescription
+        fields = [
+            "id",
+            "reference",
+            "customer",
+            "customer_name",
+            "branch",
+            "branch_code",
+            "branch_name",
+            "prescription_date",
+            "source",
+            "od_sph",
+            "od_cyl",
+            "od_axis",
+            "od_add",
+            "os_sph",
+            "os_cyl",
+            "os_axis",
+            "os_add",
+            "pd",
+            "notes",
+            "supersedes",
+            "supersedes_reference",
+            "created_by",
+            "created_at",
+        ]
+        read_only_fields = ["id", "reference", "created_by", "created_at"]
+
+    def get_reference(self, obj):
+        return obj.reference
+
+    def get_supersedes_reference(self, obj):
+        return obj.supersedes.reference if obj.supersedes_id else None
+
+    def validate_source(self, value):
+        if value != Prescription.SOURCE_EXTERNAL:
+            raise serializers.ValidationError(
+                "Only externally sourced prescriptions are supported in this release."
+            )
+        return value
+
+    def validate_notes(self, value):
+        return str(value or "").strip()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+
+        branch = resolve_prescription_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        attrs.pop("branch", None)
+        attrs["branch"] = branch
+
+        prior = attrs.get("supersedes")
+        if prior is not None:
+            customer = attrs.get("customer")
+            if customer is None and self.instance is not None:
+                customer = self.instance.customer
+            if customer is None or prior.customer_id != customer.pk:
+                raise serializers.ValidationError(
+                    {"supersedes": "The prior prescription must belong to this customer."}
+                )
+            if (
+                not request.user.can_view_all_branches
+                and prior.branch_id != request.user.branch_id
+            ):
+                raise serializers.ValidationError(
+                    {"supersedes": "The prior prescription is outside your branch scope."}
+                )
+
+        quarter_diopter_fields = (
+            "od_sph",
+            "od_cyl",
+            "od_add",
+            "os_sph",
+            "os_cyl",
+            "os_add",
+        )
+        for field_name in quarter_diopter_fields:
+            value = attrs.get(field_name)
+            if value is not None and value % Decimal("0.25") != 0:
+                raise serializers.ValidationError(
+                    {field_name: "Use quarter-diopter increments (0.25)."}
+                )
+
+        return attrs
+
+    def create(self, validated_data):
+        validated_data["created_by"] = self.context["request"].user
+        return super().create(validated_data)
 
 
 class StockSerializer(serializers.ModelSerializer):

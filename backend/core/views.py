@@ -18,17 +18,25 @@ from .models import (
     BranchStock,
     Customer,
     ENTRY_TYPE_CHOICES,
+    Prescription,
     Product,
     ProductVariant,
     StockMovement,
     normalize_phone_number,
 )
-from .permissions import CanManageCustomers, CanPostStockEntry, IsSuperAdmin
+from .permissions import (
+    CanManageCustomers,
+    CanPostStockEntry,
+    CanReadPrescriptions,
+    CanRecordPrescriptions,
+    IsSuperAdmin,
+)
 from .serializers import (
     BranchSerializer,
     CustomerDuplicateCheckSerializer,
     CustomerSerializer,
     PositiveWholeNumberField,
+    PrescriptionSerializer,
     customer_match_summary,
     ProductVariantSerializer,
     ProductSerializer,
@@ -85,6 +93,58 @@ def filter_customers(queryset, params):
     if digits:
         condition |= Q(phone__icontains=digits)
     return queryset.filter(condition)
+
+
+def prescription_queryset_for(user):
+    """Scope optical records to the caller's explicitly granted branch access."""
+    scope, branch_id = resolve_branch_filter(user, None)
+    queryset = Prescription.objects.select_related(
+        "customer", "branch", "created_by", "supersedes"
+    )
+    if scope == "single":
+        queryset = queryset.filter(branch_id=branch_id)
+    return queryset
+
+
+class PrescriptionListView(generics.ListCreateAPIView):
+    """Dedicated optical history list/create endpoint.
+
+    Optical values are intentionally not embedded in customer responses; the
+    profile fetches this endpoint separately after authorization.
+    """
+
+    serializer_class = PrescriptionSerializer
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanRecordPrescriptions()]
+        return [IsAuthenticated(), CanReadPrescriptions()]
+
+    def get_queryset(self):
+        queryset = prescription_queryset_for(self.request.user)
+
+        customer_id = self.request.query_params.get("customer")
+        if customer_id:
+            if customer_id.isdigit():
+                queryset = queryset.filter(customer_id=int(customer_id))
+            else:
+                queryset = queryset.none()
+
+        raw_branch = self.request.query_params.get("branch")
+        if raw_branch is not None:
+            scope, branch_id = resolve_branch_filter(self.request.user, raw_branch)
+            if scope == "single":
+                queryset = queryset.filter(branch_id=branch_id)
+
+        return queryset.order_by("-prescription_date", "-id")
+
+
+class PrescriptionDetailView(generics.RetrieveAPIView):
+    serializer_class = PrescriptionSerializer
+    permission_classes = [IsAuthenticated, CanReadPrescriptions]
+
+    def get_queryset(self):
+        return prescription_queryset_for(self.request.user)
 
 
 class CustomerListView(generics.ListCreateAPIView):

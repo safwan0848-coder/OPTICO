@@ -49,3 +49,49 @@ class CanManageCustomers(BasePermission):
         if user.can_view_all_branches:
             return True
         return user.role in (ROLE_STAFF, ROLE_MANAGER) and bool(user.branch_id)
+
+
+def has_explicit_prescription_permission(user, codename):
+    """Check an assigned permission, ignoring Django superuser shortcuts.
+
+    Superuser status implies every Django permission through ``has_perm()``.
+    Optical access must be explicitly assigned to the user or one of their
+    groups, so that implicit role or superuser access cannot grant it.
+    """
+    if not user or not user.is_authenticated:
+        return False
+    if user.user_permissions.filter(
+        content_type__app_label="core", codename=codename
+    ).exists():
+        return True
+    return user.groups.filter(
+        permissions__content_type__app_label="core",
+        permissions__codename=codename,
+    ).exists()
+
+
+class CanReadPrescriptions(BasePermission):
+    """Explicitly granted permission to read optical history.
+
+    This is intentionally independent of customer-read and customer-write
+    access. Optical history is clinical data and is never inferred from a
+    role, Super Admin status, or the ability to manage customers.
+    """
+
+    message = "You are not authorized to read prescriptions."
+
+    def has_permission(self, request, view):
+        return has_explicit_prescription_permission(
+            request.user, "view_prescription"
+        )
+
+
+class CanRecordPrescriptions(BasePermission):
+    """Explicitly granted permission to record an optical prescription."""
+
+    message = "You are not authorized to record prescriptions."
+
+    def has_permission(self, request, view):
+        return has_explicit_prescription_permission(
+            request.user, "add_prescription"
+        )

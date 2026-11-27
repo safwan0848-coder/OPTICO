@@ -18,6 +18,16 @@ urlpatterns = [
         views.CustomerDetailView.as_view(),
         name="customer-detail",
     ),
+    path(
+        "prescriptions/",
+        views.PrescriptionListView.as_view(),
+        name="prescription-list",
+    ),
+    path(
+        "prescriptions/<int:pk>/",
+        views.PrescriptionDetailView.as_view(),
+        name="prescription-detail",
+    ),
     path("stock/", views.StockListView.as_view(), name="stock-list"),
     path("stock/items/", views.StockItemLookupView.as_view(), name="stock-item-lookup"),
     path("stock/balance/", views.StockBalanceView.as_view(), name="stock-balance"),

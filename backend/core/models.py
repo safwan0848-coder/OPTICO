@@ -1,5 +1,6 @@
 """Milestone 1 shared masters, customers and branch stock."""
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
 import json
@@ -340,3 +341,91 @@ class Customer(models.Model):
         self.email = self.email.strip().lower()
         self.address = self.address.strip()
         super().save(*args, **kwargs)
+
+
+class Prescription(models.Model):
+    """An immutable optical prescription version with correction lineage.
+
+    Corrections are recorded as new rows rather than edits so the values used
+    on an earlier prescription remain available for audit and service history.
+    """
+
+    SOURCE_EXTERNAL = "external"
+    SOURCE_IN_STORE = "in_store"
+    SOURCE_CHOICES = [
+        (SOURCE_EXTERNAL, "External prescription"),
+        (SOURCE_IN_STORE, "In-store refraction"),
+    ]
+
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.PROTECT,
+        related_name="prescriptions",
+    )
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.PROTECT,
+        related_name="prescriptions",
+    )
+    prescription_date = models.DateField()
+    source = models.CharField(
+        max_length=16,
+        choices=SOURCE_CHOICES,
+        default=SOURCE_EXTERNAL,
+    )
+    notes = models.TextField(blank=True, default="")
+
+    od_sph = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    od_cyl = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    od_axis = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(180)],
+    )
+    od_add = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    os_sph = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    os_cyl = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    os_axis = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(180)],
+    )
+    os_add = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    pd = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    supersedes = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="corrections",
+    )
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.PROTECT,
+        related_name="prescriptions_recorded",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-prescription_date", "-id"]
+        indexes = [
+            models.Index(
+                fields=["customer", "-prescription_date", "-id"],
+                name="core_presc_customer_date_idx",
+            ),
+            models.Index(
+                fields=["branch", "-prescription_date", "-id"],
+                name="core_presc_branch_date_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"RX-{self.pk:06d} - {self.customer.name} ({self.prescription_date})"
+
+    @property
+    def reference(self):
+        return f"RX-{self.pk:06d}"

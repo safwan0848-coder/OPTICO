@@ -124,3 +124,37 @@ def resolve_customer_origin_branch_for_write(user, raw_branch):
     if not branch.is_active:
         raise PermissionDenied("The selected branch is not active.")
     return branch
+
+
+def resolve_prescription_branch_for_write(user, raw_branch):
+    """Resolve the branch where a prescription is being recorded.
+
+    Optical access is granted separately from customer access. Branch users
+    still write only at their assigned branch; Super Admin must state one
+    explicitly because head office has no implicit branch.
+    """
+    if not user.is_authenticated:
+        raise PermissionDenied("Authentication is required.")
+
+    raw = "" if raw_branch is None else str(raw_branch).strip()
+    if not user.can_view_all_branches:
+        if raw.lower() == "all":
+            raise PermissionDenied("You may only use your assigned branch.")
+        branch = _find_branch(raw) if raw else None
+        if branch is not None and branch.pk != user.branch_id:
+            raise PermissionDenied("You may only use your assigned branch.")
+        branch = branch or Branch.objects.filter(pk=user.branch_id).first()
+        if branch is None:
+            raise PermissionDenied("Your account has no branch assignment.")
+        if not branch.is_active:
+            raise PermissionDenied("Your branch is not active.")
+        return branch
+
+    if not raw or raw.lower() == "all":
+        raise ValidationError({"branch": "Select a branch for this prescription."})
+    branch = _find_branch(raw)
+    if branch is None:
+        raise NotFound("Branch not found.")
+    if not branch.is_active:
+        raise PermissionDenied("The selected branch is not active.")
+    return branch

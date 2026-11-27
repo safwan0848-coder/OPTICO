@@ -6,6 +6,7 @@ import tempfile
 import uuid
 from unittest.mock import patch
 
+from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
 from django.test import TestCase
@@ -18,6 +19,7 @@ from .models import (
     Branch,
     BranchStock,
     Customer,
+    Prescription,
     Product,
     ProductImage,
     ProductVariant,
@@ -1834,3 +1836,338 @@ class CustomerDirectoryApiTests(APITestCase):
         self.assertEqual(response.data["originating_branch"]["code"], "CUSB")
         for unsupported in ("prescriptions", "invoices", "payments", "balances"):
             self.assertNotIn(unsupported, response.data)
+
+
+class PrescriptionHistoryApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="RXA", name="Prescription QA A")
+        cls.branch_b = Branch.objects.create(code="RXB", name="Prescription QA B")
+
+        cls.prescriber_a = User.objects.create_user(
+            "rx.prescriber.a@optico.local",
+            "PrescriberA@12345",
+            full_name="Authorized Optometrist A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.prescriber_b = User.objects.create_user(
+            "rx.prescriber.b@optico.local",
+            "PrescriberB@12345",
+            full_name="Authorized Optometrist B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.unauthorized_staff = User.objects.create_user(
+            "rx.customer.clerk@optico.local",
+            "Clerk@12345",
+            full_name="Customer Clerk Without Optical Access",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.unassigned_authorized = User.objects.create_user(
+            "rx.unassigned@optico.local",
+            "Unassigned@12345",
+            full_name="Authorized But Unassigned",
+            role=ROLE_STAFF,
+        )
+        cls.admin_without_permissions = User.objects.create_superuser(
+            "rx.admin.no.perms@optico.local",
+            "AdminNoPerms@12345",
+            full_name="Head Office Without Optical Access",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.admin_with_permissions = User.objects.create_superuser(
+            "rx.admin.perms@optico.local",
+            "AdminPerms@12345",
+            full_name="Head Office With Optical Access",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+        cls.grant(cls.prescriber_a, "view_prescription", "add_prescription")
+        cls.grant(cls.prescriber_b, "view_prescription", "add_prescription")
+        cls.grant(cls.unassigned_authorized, "view_prescription", "add_prescription")
+        cls.grant(cls.admin_with_permissions, "view_prescription", "add_prescription")
+
+        cls.customer = Customer.objects.create(
+            name="Prescription QA Customer",
+            phone="9876500001",
+            email="rx.qa@example.com",
+            address="1 Optical Street",
+            originating_branch=cls.branch_b,
+            created_by=cls.prescriber_b,
+            updated_by=cls.prescriber_b,
+        )
+
+    @classmethod
+    def grant(cls, user, *codenames):
+        user.user_permissions.add(
+            *Permission.objects.filter(codename__in=codenames)
+        )
+        for attribute in ("_perm_cache", "_group_perm_cache"):
+            if hasattr(user, attribute):
+                delattr(user, attribute)
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    def payload(self, **overrides):
+        data = {
+            "customer": self.customer.pk,
+            "prescription_date": "2026-11-20",
+            "source": "external",
+            "od_sph": "-1.25",
+            "od_cyl": "-0.50",
+            "od_axis": 180,
+            "od_add": "",
+            "os_sph": "0",
+            "os_cyl": "0",
+            "os_axis": "",
+            "os_add": "1.25",
+            "pd": "63.5",
+            "notes": "Externally supplied prescription",
+        }
+        data.update(overrides)
+        return data
+
+    def test_read_and_write_require_explicit_permissions(self):
+        response = self.client.get("/api/prescriptions/")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        response = self.client.post("/api/prescriptions/", self.payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.authenticate(self.unauthorized_staff)
+        response = self.client.get("/api/prescriptions/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        response = self.client.post("/api/prescriptions/", self.payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.admin_without_permissions)
+        response = self.client.get("/api/prescriptions/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        response = self.client.post("/api/prescriptions/", self.payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_create_detail_history_and_customer_profile_separation(self):
+        self.authenticate(self.prescriber_a)
+        created = self.client.post("/api/prescriptions/", self.payload(), format="json")
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        prescription_id = created.data["id"]
+        self.assertEqual(created.data["reference"], f"RX-{prescription_id:06d}")
+        self.assertEqual(created.data["branch_code"], "RXA")
+        self.assertEqual(created.data["source"], "external")
+        self.assertEqual(created.data["created_by"], self.prescriber_a.email)
+        self.assertIsNone(created.data["od_add"])
+        self.assertEqual(created.data["os_sph"], "0.00")
+
+        detail = self.client.get(f"/api/prescriptions/{prescription_id}/")
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        self.assertEqual(detail.data["od_sph"], "-1.25")
+        self.assertEqual(detail.data["notes"], "Externally supplied prescription")
+
+        history = self.client.get(
+            "/api/prescriptions/", {"customer": self.customer.pk}
+        )
+        self.assertEqual(history.status_code, status.HTTP_200_OK, history.data)
+        self.assertEqual([row["id"] for row in history.data], [prescription_id])
+
+        profile = self.client.get(f"/api/customers/{self.customer.pk}/")
+        self.assertEqual(profile.status_code, status.HTTP_200_OK, profile.data)
+        self.assertNotIn("prescriptions", profile.data)
+
+    def test_branch_scope_and_explicit_branch_selection(self):
+        self.authenticate(self.prescriber_a)
+        own = self.client.post(
+            "/api/prescriptions/", self.payload(branch="RXA"), format="json"
+        )
+        self.assertEqual(own.status_code, status.HTTP_201_CREATED, own.data)
+
+        self.authenticate(self.prescriber_b)
+        other = self.client.post(
+            "/api/prescriptions/", self.payload(branch="RXB"), format="json"
+        )
+        self.assertEqual(other.status_code, status.HTTP_201_CREATED, other.data)
+
+        self.authenticate(self.prescriber_a)
+        scoped_list = self.client.get(
+            "/api/prescriptions/", {"customer": self.customer.pk}
+        )
+        self.assertEqual(scoped_list.status_code, status.HTTP_200_OK, scoped_list.data)
+        self.assertEqual([row["id"] for row in scoped_list.data], [own.data["id"]])
+
+        denied_detail = self.client.get(f"/api/prescriptions/{other.data['id']}/")
+        self.assertEqual(denied_detail.status_code, status.HTTP_404_NOT_FOUND)
+
+        denied_override = self.client.post(
+            "/api/prescriptions/", self.payload(branch="RXB"), format="json"
+        )
+        self.assertEqual(denied_override.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.admin_with_permissions)
+        missing_branch = self.client.post(
+            "/api/prescriptions/", self.payload(), format="json"
+        )
+        self.assertEqual(missing_branch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("branch", missing_branch.data)
+
+        admin_created = self.client.post(
+            "/api/prescriptions/", self.payload(branch="RXB"), format="json"
+        )
+        self.assertEqual(admin_created.status_code, status.HTTP_201_CREATED, admin_created.data)
+        self.assertEqual(admin_created.data["branch_code"], "RXB")
+
+        admin_list = self.client.get(
+            "/api/prescriptions/", {"customer": self.customer.pk}
+        )
+        self.assertEqual(admin_list.status_code, status.HTTP_200_OK, admin_list.data)
+        self.assertEqual(
+            {row["id"] for row in admin_list.data},
+            {own.data["id"], other.data["id"], admin_created.data["id"]},
+        )
+
+    def test_supersedes_lineage_preserves_original_values(self):
+        self.authenticate(self.prescriber_a)
+        original = self.client.post("/api/prescriptions/", self.payload(), format="json")
+        self.assertEqual(original.status_code, status.HTTP_201_CREATED, original.data)
+        original_id = original.data["id"]
+
+        correction = self.client.post(
+            "/api/prescriptions/",
+            self.payload(
+                od_sph="-2.00",
+                notes="Corrected externally supplied values",
+                supersedes=original_id,
+            ),
+            format="json",
+        )
+        self.assertEqual(correction.status_code, status.HTTP_201_CREATED, correction.data)
+        self.assertEqual(correction.data["supersedes"], original_id)
+        self.assertEqual(
+            correction.data["supersedes_reference"], f"RX-{original_id:06d}"
+        )
+
+        original_detail = self.client.get(f"/api/prescriptions/{original_id}/")
+        self.assertEqual(original_detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(original_detail.data["od_sph"], "-1.25")
+        self.assertEqual(
+            original_detail.data["notes"], "Externally supplied prescription"
+        )
+        self.assertIsNone(original_detail.data["supersedes"])
+
+        original_row = Prescription.objects.get(pk=original_id)
+        self.assertEqual(str(original_row.od_sph), "-1.25")
+        self.assertEqual(str(original_row.os_add), "1.25")
+        self.assertIsNone(original_row.supersedes_id)
+
+        history = self.client.get(
+            "/api/prescriptions/", {"customer": self.customer.pk}
+        )
+        self.assertEqual(history.status_code, status.HTTP_200_OK, history.data)
+        self.assertEqual(
+            [row["id"] for row in history.data],
+            [correction.data["id"], original_id],
+        )
+
+        other_customer = Customer.objects.create(
+            name="Other QA Customer",
+            phone="9876500002",
+            originating_branch=self.branch_a,
+            created_by=self.prescriber_a,
+            updated_by=self.prescriber_a,
+        )
+        wrong_customer = self.client.post(
+            "/api/prescriptions/",
+            self.payload(customer=other_customer.pk, supersedes=original_id),
+            format="json",
+        )
+        self.assertEqual(wrong_customer.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("supersedes", wrong_customer.data)
+
+        self.authenticate(self.prescriber_b)
+        prior_b = self.client.post(
+            "/api/prescriptions/", self.payload(branch="RXB"), format="json"
+        )
+        self.assertEqual(prior_b.status_code, status.HTTP_201_CREATED, prior_b.data)
+
+        self.authenticate(self.prescriber_a)
+        out_of_scope = self.client.post(
+            "/api/prescriptions/",
+            self.payload(supersedes=prior_b.data["id"]),
+            format="json",
+        )
+        self.assertEqual(out_of_scope.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("supersedes", out_of_scope.data)
+
+    def test_optical_validation_and_blank_zero_distinction(self):
+        self.authenticate(self.prescriber_a)
+        bad_axis = self.client.post(
+            "/api/prescriptions/", self.payload(od_axis=181), format="json"
+        )
+        self.assertEqual(bad_axis.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("od_axis", bad_axis.data)
+
+        bad_increment = self.client.post(
+            "/api/prescriptions/", self.payload(od_sph="-1.30"), format="json"
+        )
+        self.assertEqual(bad_increment.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("od_sph", bad_increment.data)
+
+        unsupported_source = self.client.post(
+            "/api/prescriptions/", self.payload(source="in_store"), format="json"
+        )
+        self.assertEqual(unsupported_source.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("source", unsupported_source.data)
+
+        blank_and_zero = self.client.post(
+            "/api/prescriptions/",
+            self.payload(
+                od_sph="",
+                od_axis="",
+                os_sph="0",
+                os_axis=0,
+                pd="",
+            ),
+            format="json",
+        )
+        self.assertEqual(
+            blank_and_zero.status_code, status.HTTP_201_CREATED, blank_and_zero.data
+        )
+        self.assertIsNone(blank_and_zero.data["od_sph"])
+        self.assertIsNone(blank_and_zero.data["od_axis"])
+        self.assertIsNone(blank_and_zero.data["pd"])
+        self.assertEqual(blank_and_zero.data["os_sph"], "0.00")
+        self.assertEqual(blank_and_zero.data["os_axis"], 0)
+
+        row = Prescription.objects.get(pk=blank_and_zero.data["id"])
+        self.assertIsNone(row.od_sph)
+        self.assertIsNone(row.od_axis)
+        self.assertIsNone(row.pd)
+        self.assertEqual(str(row.os_sph), "0.00")
+        self.assertEqual(row.os_axis, 0)
+
+    def test_permission_holder_without_branch_assignment_is_denied(self):
+        self.authenticate(self.unassigned_authorized)
+        response = self.client.get("/api/prescriptions/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        response = self.client.post("/api/prescriptions/", self.payload(), format="json")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_auth_payload_exposes_only_explicit_optical_capabilities(self):
+        login = self.client.post(
+            "/api/auth/login/",
+            {
+                "email": self.prescriber_a.email,
+                "password": "PrescriberA@12345",
+            },
+            format="json",
+        )
+        self.assertEqual(login.status_code, status.HTTP_200_OK, login.data)
+        self.assertTrue(login.data["user"]["can_view_prescriptions"])
+        self.assertTrue(login.data["user"]["can_record_prescriptions"])
+
+        self.authenticate(self.admin_without_permissions)
+        response = self.client.get("/api/auth/me/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertFalse(response.data["can_view_prescriptions"])
+        self.assertFalse(response.data["can_record_prescriptions"])
