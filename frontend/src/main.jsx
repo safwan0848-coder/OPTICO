@@ -4,6 +4,7 @@ import App from "./App";
 import "./styles.css";
 import "./catalog.css";
 import "./stock.css";
+import "./stockAdjustment.css";
 import "./customer.css";
 import "./pos.css";
 import "./branch-management.css";

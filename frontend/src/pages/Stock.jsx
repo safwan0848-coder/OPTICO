@@ -3,6 +3,9 @@ import { Link, useNavigate } from "react-router-dom";
 import api from "../api";
 import { clearSession, getStoredUser } from "../auth";
 import AppShell from "../components/AppShell";
+import StockAdjustmentDrawer, {
+  ADJUSTMENT_REASON_LABELS,
+} from "../components/StockAdjustmentDrawer";
 
 const PAGE_SIZE = 8;
 
@@ -25,6 +28,11 @@ function formatDate(value) {
     : date.toLocaleDateString("en-IN", { dateStyle: "medium" });
 }
 
+function signedQuantity(value) {
+  const number = Number(value || 0);
+  return number > 0 ? `+${number}` : String(number);
+}
+
 export default function StockPage() {
   const navigate = useNavigate();
   const user = getStoredUser();
@@ -43,6 +51,9 @@ export default function StockPage() {
   const [page, setPage] = useState(1);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [adjustmentOpen, setAdjustmentOpen] = useState(false);
+  const [adjustmentRow, setAdjustmentRow] = useState(null);
+  const [lastAdjustment, setLastAdjustment] = useState(null);
 
   const handleFailure = useCallback(
     (err) => {
@@ -82,6 +93,19 @@ export default function StockPage() {
       setLoading(false);
     }
   }, [branch, canViewAll, handleFailure]);
+
+  const handleAdjustmentSaved = useCallback(
+    (data) => {
+      setLastAdjustment(data);
+      loadStock();
+    },
+    [loadStock],
+  );
+
+  function openAdjustment(row = null) {
+    setAdjustmentRow(row);
+    setAdjustmentOpen(true);
+  }
 
   useEffect(() => {
     loadBranches();
@@ -156,12 +180,22 @@ export default function StockPage() {
             <h1 className="stock-title">Branch Stock</h1>
             <p className="stock-subtitle">
               Review on-hand quantities, variant specifications and reorder levels
-              for the current branch scope. Stock balances are read-only here.
+              for the current branch scope. Authorized users can post signed
+              stock adjustments here.
             </p>
           </div>
           <div className="stock-actions">
             {canPost && (
-              <Link className="stock-primary" to="/stock/add">
+              <button
+                type="button"
+                className="stock-primary stock-adjust-launch"
+                onClick={() => openAdjustment()}
+              >
+                Record Adjustment
+              </button>
+            )}
+            {canPost && (
+              <Link className="stock-secondary" to="/stock/add">
                 + Add Stock
               </Link>
             )}
@@ -260,6 +294,29 @@ export default function StockPage() {
           </div>
         )}
 
+        {lastAdjustment && (
+          <section className="stock-adjustment-summary" aria-live="polite">
+            <span className="material-symbols-outlined" aria-hidden="true">
+              check_circle
+            </span>
+            <div>
+              <strong>
+                Adjustment {signedQuantity(lastAdjustment.quantity_change)} ·{" "}
+                {ADJUSTMENT_REASON_LABELS[lastAdjustment.adjustment_reason] ||
+                  lastAdjustment.adjustment_reason}
+              </strong>
+              <small>
+                Balance {lastAdjustment.balance_before} →{" "}
+                {lastAdjustment.balance_after}
+                {lastAdjustment.replayed ? " · Replayed retry" : ""}
+              </small>
+            </div>
+            <Link className="stock-link-button" to="/stock/history">
+              View in history
+            </Link>
+          </section>
+        )}
+
         <section className="stock-table-card">
           <div className="stock-table-scroll">
             <table className="stock-table">
@@ -271,16 +328,17 @@ export default function StockPage() {
                   <th>Barcode / HSN</th>
                   <th className="stock-numeric">On hand</th>
                   <th className="stock-numeric">Reorder</th>
+                  <th className="stock-numeric">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={6} className="stock-empty">Loading stock…</td>
+                    <td colSpan={7} className="stock-empty">Loading stock…</td>
                   </tr>
                 ) : visibleRows.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="stock-empty">
+                    <td colSpan={7} className="stock-empty">
                       No stock lines match the current branch and filters.
                     </td>
                   </tr>
@@ -335,6 +393,19 @@ export default function StockPage() {
                           <span className={`stock-pill ${status}`}>{quantity}</span>
                         </td>
                         <td className="stock-numeric">{reorder}</td>
+                        <td className="stock-numeric">
+                          {canPost ? (
+                            <button
+                              type="button"
+                              className="stock-adjust-action"
+                              onClick={() => openAdjustment(row)}
+                            >
+                              Adjust
+                            </button>
+                          ) : (
+                            <span className="stock-variant-spec">Read only</span>
+                          )}
+                        </td>
                       </tr>
                     );
                   })
@@ -385,9 +456,20 @@ export default function StockPage() {
 
         <p className="stock-footnote">
           {canPost
-            ? "Managers post entries for their assigned branch; Super Admin selects the destination branch."
-            : "Your role has read-only stock access. Entry posting is unavailable."}
+            ? "Managers post entries and adjustments for their assigned branch; Super Admin selects the destination branch."
+            : "Your role has read-only stock access. Entry posting and adjustments are unavailable."}
         </p>
+
+        <StockAdjustmentDrawer
+          open={adjustmentOpen}
+          onClose={() => setAdjustmentOpen(false)}
+          rows={rows}
+          branches={branches}
+          canViewAll={canViewAll}
+          defaultBranch={branch}
+          initialRow={adjustmentRow}
+          onSaved={handleAdjustmentSaved}
+        />
       </div>
     </AppShell>
   );

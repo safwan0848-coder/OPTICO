@@ -63,6 +63,7 @@ from .serializers import (
     current_stock_quantity,
     stock_is_established,
     validate_stock_item,
+    StockAdjustmentSerializer,
     StockEntrySerializer,
     StockMovementSerializer,
     StockSerializer,
@@ -747,6 +748,29 @@ class StockEntryView(APIView):
         )
 
 
+class StockAdjustmentView(APIView):
+    """Post a signed stock adjustment using the existing stock-write policy."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request):
+        serializer = StockAdjustmentSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        movement, replayed = serializer.save()
+        payload = dict(
+            StockMovementSerializer(movement, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
 class StockMovementHistoryView(generics.ListAPIView):
     serializer_class = StockMovementSerializer
 
@@ -784,6 +808,7 @@ class StockMovementHistoryView(generics.ListAPIView):
                 | Q(variant__barcode__icontains=query)
                 | Q(reference__icontains=query)
                 | Q(note__icontains=query)
+                | Q(adjustment_reason__icontains=query)
             )
         return queryset.order_by("-posted_at", "-id")
 

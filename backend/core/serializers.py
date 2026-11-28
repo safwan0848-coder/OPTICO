@@ -19,10 +19,12 @@ from .branch_access import (
     resolve_transfer_branches_for_write,
 )
 from .models import (
+    ADJUSTMENT_REASON_CHOICES,
     ALLOWED_ORDER_TRANSITIONS,
     Branch,
     BranchStock,
     Customer,
+    ENTRY_ADJUSTMENT,
     ENTRY_OPENING,
     ENTRY_RECEIVED,
     ENTRY_TYPE_CHOICES,
@@ -110,6 +112,32 @@ class PositiveWholeNumberField(serializers.IntegerField):
                 self.fail("invalid")
             data = int(data)
         return super().to_internal_value(data)
+
+
+class SignedNonZeroWholeNumberField(serializers.IntegerField):
+    """A signed integer delta that rejects booleans, fractions and zero."""
+
+    def to_internal_value(self, data):
+        if isinstance(data, bool):
+            self.fail("invalid")
+        if isinstance(data, str):
+            text = data.strip()
+            digits = text[1:] if text[:1] in {"+", "-"} else text
+            if not digits.isdigit():
+                self.fail("invalid")
+            data = int(text)
+        elif isinstance(data, float):
+            if not data.is_integer():
+                self.fail("invalid")
+            data = int(data)
+        elif isinstance(data, Decimal):
+            if data != data.to_integral_value():
+                self.fail("invalid")
+            data = int(data)
+        value = super().to_internal_value(data)
+        if value == 0:
+            raise serializers.ValidationError("Quantity change must not be zero.")
+        return value
 
 
 class BlankAsNullDecimalField(serializers.DecimalField):
@@ -219,6 +247,46 @@ def replay_or_conflict(movement, expected):
     if movement_fingerprint(movement) != expected:
         raise StockConflict(
             "This retry identifier was already used for a different stock entry."
+        )
+    return movement
+
+
+def stock_adjustment_fingerprint(
+    branch, product, variant, quantity, reason, reference, note, actor
+):
+    """Build the replay fingerprint for one signed stock adjustment."""
+
+    return {
+        "branch_id": branch.pk,
+        "product_id": product.pk,
+        "variant_id": variant.pk if variant else None,
+        "entry_type": ENTRY_ADJUSTMENT,
+        "quantity": quantity,
+        "reason": reason,
+        "reference": (reference or "").strip(),
+        "note": (note or "").strip(),
+        "actor_id": actor.pk,
+    }
+
+
+def adjustment_fingerprint(movement):
+    return {
+        "branch_id": movement.branch_id,
+        "product_id": movement.product_id,
+        "variant_id": movement.variant_id,
+        "entry_type": movement.entry_type,
+        "quantity": movement.quantity_added - movement.quantity_removed,
+        "reason": movement.adjustment_reason,
+        "reference": (movement.reference or "").strip(),
+        "note": (movement.note or "").strip(),
+        "actor_id": movement.actor_id,
+    }
+
+
+def replay_adjustment_or_conflict(movement, expected):
+    if adjustment_fingerprint(movement) != expected:
+        raise StockConflict(
+            "This retry identifier was already used for a different stock adjustment."
         )
     return movement
 
@@ -1322,6 +1390,7 @@ class StockMovementSerializer(serializers.ModelSerializer):
     variant = ProductVariantSerializer(read_only=True)
     item = serializers.CharField(source="item_label", read_only=True)
     entry_type_label = serializers.SerializerMethodField()
+    quantity_change = serializers.SerializerMethodField()
     actor = serializers.CharField(source="actor.email", read_only=True)
     actor_name = serializers.CharField(source="actor.full_name", read_only=True)
 
@@ -1337,7 +1406,10 @@ class StockMovementSerializer(serializers.ModelSerializer):
             "entry_type_label",
             "quantity_added",
             "quantity_removed",
+            "quantity_change",
+            "balance_before",
             "balance_after",
+            "adjustment_reason",
             "actor",
             "actor_name",
             "posted_at",
@@ -1348,6 +1420,9 @@ class StockMovementSerializer(serializers.ModelSerializer):
 
     def get_entry_type_label(self, obj):
         return obj.get_entry_type_display()
+
+    def get_quantity_change(self, obj):
+        return obj.quantity_added - obj.quantity_removed
 
 
 class StockTransferLineSerializer(serializers.ModelSerializer):
@@ -1678,6 +1753,139 @@ class StockEntrySerializer(serializers.Serializer):
                     ).first()
                     if existing is not None:
                         return replay_or_conflict(existing, expected), True
+                    if attempt == 0:
+                        continue
+                    raise serializers.ValidationError(
+                        {"detail": "Stock changed concurrently; please retry."}
+                    ) from exc
+
+
+class StockAdjustmentSerializer(serializers.Serializer):
+    """Validate and atomically post one signed branch stock adjustment.
+
+    Permission assumptions:
+    * Shop Managers may adjust only their assigned, active branch.
+    * Super Admin may adjust any active branch but must state it explicitly.
+    * Billing Staff and other roles cannot post adjustments.
+
+    Returns and refunds are deliberately excluded from ``reason``; this slice
+    only supports damage, count mismatch and correction adjustments.
+    """
+
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    quantity = SignedNonZeroWholeNumberField()
+    reason = serializers.ChoiceField(choices=ADJUSTMENT_REASON_CHOICES)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    idempotency_key = serializers.CharField(max_length=64)
+
+    def validate_idempotency_key(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        branch = resolve_stock_branch_for_write(request.user, attrs.get("branch"))
+        variant = validate_stock_item(attrs["product"], attrs.get("variant"))
+        attrs["branch"] = branch
+        attrs["variant"] = variant
+        attrs["reference"] = (attrs.get("reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        return attrs
+
+    def create(self, validated_data):
+        branch = validated_data["branch"]
+        product = validated_data["product"]
+        variant = validated_data["variant"]
+        quantity = validated_data["quantity"]
+        actor = self.context["request"].user
+        key = validated_data["idempotency_key"]
+        expected = stock_adjustment_fingerprint(
+            branch,
+            product,
+            variant,
+            quantity,
+            validated_data["reason"],
+            validated_data["reference"],
+            validated_data["note"],
+            actor,
+        )
+
+        with transaction.atomic():
+            existing = StockMovement.objects.select_for_update().filter(
+                idempotency_key=key
+            ).first()
+            if existing is not None:
+                return replay_adjustment_or_conflict(existing, expected), True
+
+            for attempt in range(2):
+                try:
+                    with transaction.atomic():
+                        stock = locked_stock_row(branch, product, variant)
+                        if stock is None:
+                            stock = BranchStock.objects.create(
+                                branch=branch,
+                                product=product,
+                                variant=variant,
+                                quantity_on_hand=0,
+                            )
+                            stock = BranchStock.objects.select_for_update().get(
+                                pk=stock.pk
+                            )
+
+                        before = stock.quantity_on_hand
+                        after = before + quantity
+                        if after < 0:
+                            raise serializers.ValidationError(
+                                {"quantity": "Adjustment cannot result in negative stock."}
+                            )
+                        if after < stock.quantity_reserved:
+                            raise serializers.ValidationError(
+                                {
+                                    "quantity": (
+                                        "Reduction would bring on-hand stock below "
+                                        f"the {stock.quantity_reserved} units already "
+                                        "reserved."
+                                    )
+                                }
+                            )
+
+                        stock.quantity_on_hand = after
+                        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+                        movement = StockMovement.objects.create(
+                            branch=branch,
+                            product=product,
+                            variant=variant,
+                            entry_type=ENTRY_ADJUSTMENT,
+                            quantity_added=quantity if quantity > 0 else 0,
+                            quantity_removed=-quantity if quantity < 0 else 0,
+                            balance_before=before,
+                            balance_after=after,
+                            adjustment_reason=validated_data["reason"],
+                            reference=validated_data["reference"],
+                            note=validated_data["note"],
+                            actor=actor,
+                            idempotency_key=key,
+                        )
+                    return movement, False
+                except IntegrityError as exc:
+                    existing = StockMovement.objects.select_for_update().filter(
+                        idempotency_key=key
+                    ).first()
+                    if existing is not None:
+                        return replay_adjustment_or_conflict(existing, expected), True
                     if attempt == 0:
                         continue
                     raise serializers.ValidationError(

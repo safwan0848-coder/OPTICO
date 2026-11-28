@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import api from "../api";
 import { clearSession, getStoredUser } from "../auth";
 import AppShell from "../components/AppShell";
+import { ADJUSTMENT_REASON_LABELS } from "../components/StockAdjustmentDrawer";
 
 function errorMessage(err, fallback) {
   return err.response?.data?.detail || fallback;
@@ -14,6 +15,11 @@ function formatDateTime(value) {
   return Number.isNaN(date.getTime())
     ? "—"
     : date.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function signedQuantity(value) {
+  const number = Number(value || 0);
+  return number > 0 ? `+${number}` : String(number);
 }
 
 export default function StockHistoryPage() {
@@ -88,7 +94,10 @@ export default function StockHistoryPage() {
   }, [loadHistory]);
 
   const stats = useMemo(() => {
-    const units = rows.reduce((sum, row) => sum + Number(row.quantity_added || 0), 0);
+    const units = rows.reduce(
+      (sum, row) => sum + Number(row.quantity_change ?? row.quantity_added ?? 0),
+      0,
+    );
     const items = new Set(rows.map((row) => row.item || row.product?.name));
     const branches = new Set(rows.map((row) => row.branch?.code));
     const latest = rows.reduce(
@@ -126,8 +135,8 @@ export default function StockHistoryPage() {
             <p className="stock-eyebrow">Store operations · Inventory</p>
             <h1 className="stock-title">Stock History</h1>
             <p className="stock-subtitle">
-              Audit trail of opening and received stock entries, with actor,
-              reference and the balance recorded after each movement.
+              Audit trail of stock entries and signed adjustments, with reason,
+              actor, reference and before/after balances for each movement.
             </p>
           </div>
           <div className="stock-actions">
@@ -149,9 +158,9 @@ export default function StockHistoryPage() {
             <p className="stock-kpi-note">Matching audit entries</p>
           </article>
           <article className="stock-kpi">
-            <p className="stock-kpi-label">Units added</p>
+            <p className="stock-kpi-label">Net units</p>
             <strong className="stock-kpi-value">{stats.units}</strong>
-            <p className="stock-kpi-note">Across all listed movements</p>
+            <p className="stock-kpi-note">Signed change across listed movements</p>
           </article>
           <article className="stock-kpi">
             <p className="stock-kpi-label">Items affected</p>
@@ -204,6 +213,7 @@ export default function StockHistoryPage() {
               <option value="">All entry types</option>
               <option value="opening_stock">Opening Stock</option>
               <option value="stock_received">Stock Received</option>
+              <option value="stock_adjustment">Stock Adjustment</option>
             </select>
           </label>
 
@@ -259,14 +269,35 @@ export default function StockHistoryPage() {
                   </div>
                 </div>
                 <div className="stock-movement-metric">
-                  <span>Quantity added</span>
-                  <strong className="stock-movement-added">
-                    +{row.quantity_added}
+                  <span>Change</span>
+                  <strong
+                    className={`stock-movement-change ${
+                      Number(row.quantity_change ?? 0) < 0
+                        ? "stock-movement-change-negative"
+                        : Number(row.quantity_change ?? 0) > 0
+                          ? "stock-movement-change-positive"
+                          : ""
+                    }`}
+                  >
+                    {signedQuantity(row.quantity_change ?? row.quantity_added)}
                   </strong>
                 </div>
                 <div className="stock-movement-metric">
-                  <span>Balance after</span>
-                  <strong>{row.balance_after}</strong>
+                  <span>Reason</span>
+                  <strong>
+                    {row.adjustment_reason
+                      ? ADJUSTMENT_REASON_LABELS[row.adjustment_reason] ||
+                        row.adjustment_reason
+                      : "—"}
+                  </strong>
+                </div>
+                <div className="stock-movement-metric">
+                  <span>Balance</span>
+                  <strong className="stock-movement-balance">
+                    {row.entry_type === "stock_adjustment"
+                      ? `${row.balance_before} → ${row.balance_after}`
+                      : row.balance_after}
+                  </strong>
                 </div>
                 <div className="stock-movement-metric">
                   <span>Actor</span>
@@ -296,8 +327,9 @@ export default function StockHistoryPage() {
         </div>
 
         <p className="stock-footnote">
-          Entry history is available read-only to Staff. Managers see their assigned
-          branch; Super Admin can select any active branch or all branches.
+          History is read-only to Staff. Adjustments show the signed change, reason
+          code and before/after balances. Managers see their assigned branch; Super
+          Admin can select any active branch or all branches.
         </p>
       </div>
     </AppShell>

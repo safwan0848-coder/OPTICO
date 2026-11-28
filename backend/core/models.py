@@ -21,17 +21,28 @@ ENTRY_RECEIVED = "stock_received"
 ENTRY_SALE = "sale_deduction"
 ENTRY_TRANSFER_OUT = "transfer_out"
 ENTRY_TRANSFER_IN = "transfer_in"
+ENTRY_ADJUSTMENT = "stock_adjustment"
 ENTRY_TYPE_CHOICES = [
     (ENTRY_OPENING, "Opening Stock"),
     (ENTRY_RECEIVED, "Stock Received"),
     (ENTRY_SALE, "POS Sale Deduction"),
     (ENTRY_TRANSFER_OUT, "Stock Transfer Out"),
     (ENTRY_TRANSFER_IN, "Stock Transfer In"),
+    (ENTRY_ADJUSTMENT, "Stock Adjustment"),
+]
+_ADJUSTMENT_REASON_DAMAGE = "damage"
+_ADJUSTMENT_REASON_COUNT_MISMATCH = "count_mismatch"
+_ADJUSTMENT_REASON_CORRECTION = "correction"
+ADJUSTMENT_REASON_CHOICES = [
+    (_ADJUSTMENT_REASON_DAMAGE, "Damage"),
+    (_ADJUSTMENT_REASON_COUNT_MISMATCH, "Count Mismatch"),
+    (_ADJUSTMENT_REASON_CORRECTION, "Correction"),
 ]
 _MANUAL_ENTRY_EXCLUSIONS = {
     ENTRY_SALE,
     ENTRY_TRANSFER_OUT,
     ENTRY_TRANSFER_IN,
+    ENTRY_ADJUSTMENT,
 }
 STOCK_ENTRY_TYPE_CHOICES = [
     choice for choice in ENTRY_TYPE_CHOICES if choice[0] not in _MANUAL_ENTRY_EXCLUSIONS
@@ -368,7 +379,9 @@ class StockMovement(models.Model):
     entry_type = models.CharField(max_length=32, choices=ENTRY_TYPE_CHOICES)
     quantity_added = models.PositiveIntegerField()
     quantity_removed = models.PositiveIntegerField(default=0)
+    balance_before = models.PositiveIntegerField(null=True, blank=True)
     balance_after = models.PositiveIntegerField()
+    adjustment_reason = models.CharField(max_length=32, blank=True, default="")
     reference = models.CharField(max_length=120, blank=True, default="")
     note = models.TextField(blank=True, default="")
     actor = models.ForeignKey(

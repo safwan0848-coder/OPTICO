@@ -3734,3 +3734,422 @@ class StockTransferApiTests(APITestCase):
         entry_types = {item["value"] for item in balance.data["entry_types"]}
         self.assertNotIn("transfer_out", entry_types)
         self.assertNotIn("transfer_in", entry_types)
+
+
+class StockAdjustmentApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="ADJA", name="Adjustment Branch A")
+        cls.branch_b = Branch.objects.create(code="ADJB", name="Adjustment Branch B")
+        cls.inactive_branch = Branch.objects.create(
+            code="ADJX", name="Inactive Adjustment Branch", is_active=False
+        )
+
+        cls.simple = Product.objects.create(
+            sku="ADJ-SIMPLE",
+            barcode="8905555555555",
+            name="Adjustment Simple Frame",
+        )
+        cls.varied = Product.objects.create(
+            sku="ADJ-VARIED", name="Adjustment Varied Frame"
+        )
+        cls.black = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Black",
+            sku="ADJ-VARIED-BLK",
+            barcode="8906666666666",
+            attributes={"color": "black"},
+        )
+        cls.gold = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Gold",
+            sku="ADJ-VARIED-GLD",
+            attributes={"color": "gold"},
+        )
+        cls.other_product = Product.objects.create(sku="ADJ-OTHER", name="Other Frame")
+        cls.other_variant = ProductVariant.objects.create(
+            product=cls.other_product,
+            name="Other Blue",
+            sku="ADJ-OTHER-BLU",
+            attributes={"color": "blue"},
+        )
+        cls.low_stock_product = Product.objects.create(
+            sku="ADJ-LOW", name="Low Stock Frame"
+        )
+
+        cls.stock_a = BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.simple,
+            quantity_on_hand=10,
+            quantity_reserved=3,
+        )
+        cls.stock_b = BranchStock.objects.create(
+            branch=cls.branch_b,
+            product=cls.simple,
+            quantity_on_hand=2,
+        )
+        cls.low_stock_a = BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.low_stock_product,
+            quantity_on_hand=1,
+        )
+
+        cls.staff_a = User.objects.create_user(
+            "adjust.staff.a@optico.local",
+            "AdjustStaffA@12345",
+            full_name="Adjustment Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_a = User.objects.create_user(
+            "adjust.manager.a@optico.local",
+            "AdjustManagerA@12345",
+            full_name="Adjustment Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "adjust.admin@optico.local",
+            "AdjustAdmin@12345",
+            full_name="Adjustment Super Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+
+    def authenticate_manager(self):
+        self.authenticate(
+            "adjust.manager.a@optico.local", "AdjustManagerA@12345"
+        )
+
+    def adjustment_payload(self, **overrides):
+        payload = {
+            "branch": "ADJA",
+            "product": self.simple.pk,
+            "quantity": -2,
+            "reason": "damage",
+            "reference": "ADJ-DAMAGE-1",
+            "note": "Synthetic damage write-off",
+            "idempotency_key": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_adjustment(self, payload):
+        return self.client.post("/api/stock/adjustments/", payload, format="json")
+
+    def snapshot(self):
+        return {
+            "stock": list(
+                BranchStock.objects.order_by("id").values_list(
+                    "id",
+                    "branch_id",
+                    "product_id",
+                    "variant_id",
+                    "quantity_on_hand",
+                    "quantity_reserved",
+                )
+            ),
+            "movements": list(
+                StockMovement.objects.order_by("id").values_list(
+                    "id",
+                    "branch_id",
+                    "product_id",
+                    "variant_id",
+                    "entry_type",
+                    "quantity_added",
+                    "quantity_removed",
+                    "balance_before",
+                    "balance_after",
+                    "adjustment_reason",
+                    "actor_id",
+                    "reference",
+                    "note",
+                    "idempotency_key",
+                )
+            ),
+        }
+
+    def test_damage_reduction_is_atomic_retry_safe_and_history_complete(self):
+        self.authenticate_manager()
+        payload = self.adjustment_payload()
+        response = self.post_adjustment(payload)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["entry_type"], "stock_adjustment")
+        self.assertEqual(response.data["quantity_change"], -2)
+        self.assertEqual(response.data["quantity_removed"], 2)
+        self.assertEqual(response.data["balance_before"], 10)
+        self.assertEqual(response.data["balance_after"], 8)
+        self.assertEqual(response.data["adjustment_reason"], "damage")
+        self.assertEqual(response.data["actor"], self.manager_a.email)
+        self.assertEqual(response.data["branch"]["code"], "ADJA")
+        self.assertIsNotNone(response.data["posted_at"])
+        self.assertFalse(response.data["replayed"])
+
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 8)
+        self.assertEqual(self.stock_a.quantity_reserved, 3)
+        self.assertEqual(self.stock_a.quantity_available, 5)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        after_first = self.snapshot()
+
+        replay = self.post_adjustment(payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 8)
+        self.assertEqual(self.stock_a.quantity_reserved, 3)
+        self.assertEqual(self.stock_a.quantity_available, 5)
+        self.assertEqual(self.snapshot(), after_first)
+
+    def test_positive_correction_increases_stock_and_records_before_balance(self):
+        self.authenticate_manager()
+        response = self.post_adjustment(
+            self.adjustment_payload(
+                quantity=3,
+                reason="correction",
+                reference="ADJ-CORR-3",
+                note="Synthetic cycle-count correction",
+            )
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["quantity_change"], 3)
+        self.assertEqual(response.data["quantity_added"], 3)
+        self.assertEqual(response.data["quantity_removed"], 0)
+        self.assertEqual(response.data["balance_before"], 10)
+        self.assertEqual(response.data["balance_after"], 13)
+        self.assertEqual(response.data["adjustment_reason"], "correction")
+
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 13)
+        self.assertEqual(self.stock_a.quantity_reserved, 3)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.quantity_added, 3)
+        self.assertEqual(movement.quantity_removed, 0)
+        self.assertEqual(movement.balance_before, 10)
+        self.assertEqual(movement.balance_after, 13)
+
+    def test_zero_fractional_and_out_of_scope_reasons_are_rejected(self):
+        self.authenticate_manager()
+        before = self.snapshot()
+        cases = [
+            {"quantity": 0},
+            {"quantity": 0.0},
+            {"quantity": 1.5},
+            {"quantity": "1.5"},
+            {"quantity": "0"},
+            {"quantity": True},
+            {"reason": "customer_return"},
+            {"reason": "supplier_rtv"},
+            {"reason": "refund"},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                response = self.post_adjustment(self.adjustment_payload(**case))
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_reductions_cannot_go_negative_or_below_reserved_stock(self):
+        self.authenticate_manager()
+        before = self.snapshot()
+
+        below_reserved = self.post_adjustment(self.adjustment_payload(quantity=-8))
+        self.assertEqual(below_reserved.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("quantity", below_reserved.data)
+        self.assertIn("reserved", str(below_reserved.data["quantity"]))
+
+        negative = self.post_adjustment(
+            self.adjustment_payload(
+                product=self.low_stock_product.pk,
+                quantity=-2,
+                reference="ADJ-NEG",
+            )
+        )
+        self.assertEqual(negative.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("quantity", negative.data)
+        self.assertIn("negative", str(negative.data["quantity"]))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_exact_product_variant_lookup_is_enforced(self):
+        self.authenticate_manager()
+        before = self.snapshot()
+        invalid_cases = [
+            {"product": self.varied.pk},
+            {"product": self.varied.pk, "variant": self.other_variant.pk},
+            {"product": self.simple.pk, "variant": self.black.pk},
+        ]
+        for case in invalid_cases:
+            with self.subTest(case=case):
+                response = self.post_adjustment(self.adjustment_payload(**case))
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(self.snapshot(), before)
+
+        valid = self.post_adjustment(
+            self.adjustment_payload(
+                product=self.varied.pk,
+                variant=self.black.pk,
+                quantity=2,
+                reason="count_mismatch",
+                reference="ADJ-VARIANT",
+            )
+        )
+        self.assertEqual(valid.status_code, status.HTTP_201_CREATED, valid.data)
+        self.assertEqual(valid.data["variant"]["id"], self.black.pk)
+        variant_stock = BranchStock.objects.get(
+            branch=self.branch_a, product=self.varied, variant=self.black
+        )
+        self.assertEqual(variant_stock.quantity_on_hand, 2)
+        self.assertEqual(
+            StockMovement.objects.get().adjustment_reason, "count_mismatch"
+        )
+
+    def test_role_and_branch_permissions_are_enforced(self):
+        before = self.snapshot()
+
+        self.authenticate("adjust.staff.a@optico.local", "AdjustStaffA@12345")
+        staff_write = self.post_adjustment(self.adjustment_payload())
+        self.assertEqual(staff_write.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate_manager()
+        for override in ("ADJB", str(self.branch_b.pk), "all"):
+            with self.subTest(override=override):
+                response = self.post_adjustment(
+                    self.adjustment_payload(branch=override)
+                )
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.snapshot(), before)
+
+        self.authenticate("adjust.admin@optico.local", "AdjustAdmin@12345")
+        no_branch = self.adjustment_payload()
+        no_branch.pop("branch")
+        self.assertEqual(
+            self.post_adjustment(no_branch).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        inactive = self.post_adjustment(
+            self.adjustment_payload(branch=self.inactive_branch.code)
+        )
+        self.assertEqual(inactive.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.snapshot(), before)
+
+        approved = self.post_adjustment(
+            self.adjustment_payload(
+                branch="ADJB",
+                quantity=2,
+                reason="correction",
+                reference="ADJ-HQ-B",
+            )
+        )
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+        self.stock_b.refresh_from_db()
+        self.assertEqual(self.stock_b.quantity_on_hand, 4)
+        self.assertEqual(
+            StockMovement.objects.get().branch_id, self.branch_b.pk
+        )
+
+    def test_conflicting_retry_identifier_is_rejected_without_another_post(self):
+        self.authenticate_manager()
+        key = str(uuid.uuid4())
+        first = self.post_adjustment(
+            self.adjustment_payload(idempotency_key=key, quantity=-2)
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        after_first = self.snapshot()
+
+        changed_quantity = self.post_adjustment(
+            self.adjustment_payload(idempotency_key=key, quantity=-3)
+        )
+        self.assertEqual(changed_quantity.status_code, status.HTTP_409_CONFLICT)
+
+        changed_reason = self.post_adjustment(
+            self.adjustment_payload(idempotency_key=key, reason="correction")
+        )
+        self.assertEqual(changed_reason.status_code, status.HTTP_409_CONFLICT)
+
+        changed_note = self.post_adjustment(
+            self.adjustment_payload(idempotency_key=key, note="Changed reason note")
+        )
+        self.assertEqual(changed_note.status_code, status.HTTP_409_CONFLICT)
+
+        self.authenticate("adjust.admin@optico.local", "AdjustAdmin@12345")
+        different_actor = self.post_adjustment(
+            self.adjustment_payload(idempotency_key=key)
+        )
+        self.assertEqual(different_actor.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(self.snapshot(), after_first)
+
+    def test_invalid_retry_identifier_is_rejected_without_writes(self):
+        self.authenticate_manager()
+        before = self.snapshot()
+        for key in ("", "not-a-uuid", "x" * 65):
+            with self.subTest(key=key):
+                response = self.post_adjustment(
+                    self.adjustment_payload(idempotency_key=key)
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("idempotency_key", response.data)
+                self.assertEqual(self.snapshot(), before)
+
+        missing = self.adjustment_payload()
+        missing.pop("idempotency_key")
+        response = self.post_adjustment(missing)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("idempotency_key", response.data)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_history_exposes_before_after_reason_and_is_branch_scoped(self):
+        self.authenticate_manager()
+        created = self.post_adjustment(
+            self.adjustment_payload(note="Ledger verification adjustment")
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+
+        self.authenticate("adjust.admin@optico.local", "AdjustAdmin@12345")
+        from_b = self.post_adjustment(
+            self.adjustment_payload(
+                branch="ADJB",
+                quantity=1,
+                reason="correction",
+                reference="ADJ-HQ-HISTORY",
+                note="Head office correction adjustment",
+            )
+        )
+        self.assertEqual(from_b.status_code, status.HTTP_201_CREATED, from_b.data)
+
+        self.authenticate("adjust.staff.a@optico.local", "AdjustStaffA@12345")
+        response = self.client.get("/api/stock/movements/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(len(response.data), 1)
+        row = response.data[0]
+        self.assertEqual(row["branch"]["code"], "ADJA")
+        self.assertEqual(row["entry_type"], "stock_adjustment")
+        self.assertEqual(row["quantity_change"], -2)
+        self.assertEqual(row["balance_before"], 10)
+        self.assertEqual(row["balance_after"], 8)
+        self.assertEqual(row["adjustment_reason"], "damage")
+        self.assertEqual(row["actor"], self.manager_a.email)
+        self.assertIsNotNone(row["posted_at"])
+
+        denied = self.client.get(
+            "/api/stock/movements/", {"branch": self.branch_b.code}
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate("adjust.admin@optico.local", "AdjustAdmin@12345")
+        all_branches = self.client.get(
+            "/api/stock/movements/", {"branch": "all"}
+        )
+        self.assertEqual(all_branches.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(all_branches.data), 2)
+        searched = self.client.get("/api/stock/movements/", {"q": "damage"})
+        self.assertEqual(len(searched.data), 1)
+        self.assertEqual(searched.data[0]["branch"]["code"], "ADJA")
