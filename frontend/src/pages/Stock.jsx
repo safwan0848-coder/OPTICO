@@ -199,6 +199,11 @@ export default function StockPage() {
                 + Add Stock
               </Link>
             )}
+            {canPost && (
+              <Link className="stock-secondary" to="/stock/import">
+                Bulk Import
+              </Link>
+            )}
             <Link className="stock-secondary" to="/stock/history">
               Stock History
             </Link>

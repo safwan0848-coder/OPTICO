@@ -19,6 +19,12 @@ from .branch_access import (
     resolve_stock_branch_for_write,
     resolve_transfer_branches_for_write,
 )
+from .excel_import_service import (
+    parse_workbook,
+    post_import_batch,
+    preview_payload,
+    validate_import_rows,
+)
 from .models import (
     ADJUSTMENT_REASON_CHOICES,
     ALLOWED_ORDER_TRANSITIONS,
@@ -55,6 +61,8 @@ from .models import (
     Product,
     ProductImage,
     ProductVariant,
+    StockImportBatch,
+    StockImportBatchRow,
     StockMovement,
     StockTransfer,
     StockTransferEvent,
@@ -1430,6 +1438,154 @@ class StockMovementSerializer(serializers.ModelSerializer):
 
     def get_quantity_change(self, obj):
         return obj.quantity_added - obj.quantity_removed
+
+
+class StockImportPreviewSerializer(serializers.Serializer):
+    """Validate an uploaded workbook into a read-only opening-stock preview."""
+
+    branch = serializers.CharField(required=False, allow_blank=True)
+    file = serializers.FileField()
+    retry_uuid = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, default=""
+    )
+
+    def validate_retry_uuid(self, value):
+        if not str(value or "").strip():
+            return str(uuid.uuid4())
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        branch = resolve_stock_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        raw_rows = parse_workbook(attrs["file"])
+        rows = validate_import_rows(branch, raw_rows)
+        attrs["branch"] = branch
+        attrs["rows"] = rows
+        attrs["preview"] = preview_payload(
+            branch,
+            attrs["retry_uuid"],
+            getattr(attrs["file"], "name", "workbook.xlsx"),
+            rows,
+        )
+        return attrs
+
+
+class StockImportConfirmRowSerializer(serializers.Serializer):
+    row_number = PositiveWholeNumberField(min_value=1)
+    identifier = serializers.CharField(max_length=64)
+    variant_identifier = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, default=""
+    )
+    quantity = PositiveWholeNumberField(min_value=1)
+
+    def validate_identifier(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Enter an item SKU or barcode.")
+        return value
+
+
+class StockImportConfirmSerializer(serializers.Serializer):
+    """Revalidate and post previewed rows with one stable retry identifier."""
+
+    branch = serializers.CharField(required=False, allow_blank=True)
+    retry_uuid = serializers.CharField(max_length=64)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    rows = StockImportConfirmRowSerializer(many=True)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate_rows(self, value):
+        if not value:
+            raise serializers.ValidationError("Select at least one item row.")
+        return value
+
+    def validate(self, attrs):
+        attrs["reference"] = (attrs.get("reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        return post_import_batch(request, validated_data)
+
+
+class StockImportBatchRowSerializer(serializers.ModelSerializer):
+    product = serializers.SerializerMethodField()
+    variant = serializers.SerializerMethodField()
+    item = serializers.CharField(source="item_label", read_only=True)
+    movement_id = serializers.IntegerField(source="stock_movement_id", read_only=True)
+    balance_after = serializers.IntegerField(
+        source="stock_movement.balance_after", read_only=True
+    )
+
+    class Meta:
+        model = StockImportBatchRow
+        fields = [
+            "row_number",
+            "identifier",
+            "variant_identifier",
+            "quantity",
+            "product",
+            "variant",
+            "item",
+            "movement_id",
+            "balance_after",
+        ]
+
+    def get_product(self, obj):
+        return {
+            "id": obj.product_id,
+            "sku": obj.product.sku,
+            "name": obj.product.name,
+        }
+
+    def get_variant(self, obj):
+        if obj.variant_id is None:
+            return None
+        return {
+            "id": obj.variant_id,
+            "sku": obj.variant.sku,
+            "name": obj.variant.name,
+        }
+
+
+class StockImportBatchSerializer(serializers.ModelSerializer):
+    branch = BranchSerializer(read_only=True)
+    actor = serializers.CharField(source="actor.email", read_only=True)
+    actor_name = serializers.CharField(source="actor.full_name", read_only=True)
+    rows = StockImportBatchRowSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = StockImportBatch
+        fields = [
+            "id",
+            "retry_uuid",
+            "branch",
+            "actor",
+            "actor_name",
+            "reference",
+            "note",
+            "row_count",
+            "fingerprint",
+            "created_at",
+            "rows",
+        ]
 
 
 class StockTransferLineSerializer(serializers.ModelSerializer):

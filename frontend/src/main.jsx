@@ -9,6 +9,7 @@ import "./customer.css";
 import "./pos.css";
 import "./branch-management.css";
 import "./transfer.css";
+import "./excelImport.css";
 
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>

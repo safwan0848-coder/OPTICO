@@ -14,6 +14,7 @@ from django.test import TestCase
 from django.test.utils import override_settings
 from django.utils import timezone
 from PIL import Image
+from openpyxl import Workbook, load_workbook
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -41,6 +42,8 @@ from .models import (
     Product,
     ProductImage,
     ProductVariant,
+    StockImportBatch,
+    StockImportBatchRow,
     StockMovement,
     StockTransfer,
     StockTransferEvent,
@@ -50,6 +53,7 @@ from .models import (
     ROLE_STAFF,
     ROLE_SUPER_ADMIN,
 )
+from .excel_import_service import TEMPLATE_HEADERS, movement_idempotency_key
 
 
 class MilestoneOneAuthTests(APITestCase):
@@ -4563,3 +4567,460 @@ class CustomerReturnApiTests(APITestCase):
         admin_list = self.client.get("/api/customer-returns/", {"branch": "CRA"})
         self.assertEqual(admin_list.status_code, status.HTTP_200_OK, admin_list.data)
         self.assertEqual([row["id"] for row in admin_list.data], [created.data["id"]])
+
+
+class StockExcelImportApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="XLA", name="Excel A")
+        cls.branch_b = Branch.objects.create(code="XLB", name="Excel B")
+        cls.inactive_branch = Branch.objects.create(
+            code="XLD", name="Excel Inactive", is_active=False
+        )
+
+        cls.simple = Product.objects.create(
+            sku="XLS-SIMPLE", barcode="0001234567890", name="Simple Frame"
+        )
+        cls.varied = Product.objects.create(
+            sku="XLS-VARIED", barcode="9002222222222", name="Varied Frame"
+        )
+        cls.variant_black = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Black",
+            sku="XLS-VARIED-BLK",
+            barcode="0002222222222",
+            attributes={"color": "black"},
+        )
+        cls.new_simple = Product.objects.create(
+            sku="XLS-NEW", barcode="0003333333333", name="New Frame"
+        )
+        cls.established = Product.objects.create(
+            sku="XLS-EXIST", barcode="0004444444444", name="Established Frame"
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_a, product=cls.established, quantity_on_hand=2
+        )
+
+        cls.ambiguous_product = Product.objects.create(
+            sku="XLS-AMB-P", barcode="AMB-0001", name="Ambiguous Product"
+        )
+        cls.ambiguous_variant_product = Product.objects.create(
+            sku="XLS-AMB-V", barcode="8005555555555", name="Ambiguous Variant Product"
+        )
+        ProductVariant.objects.create(
+            product=cls.ambiguous_variant_product,
+            name="Ambiguous Black",
+            sku="AMB-0001",
+            barcode="8005566666666",
+            attributes={"color": "black"},
+        )
+
+        cls.staff_a = User.objects.create_user(
+            "excel.staff.a@optico.local",
+            "StaffA@12345",
+            full_name="Excel Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_a = User.objects.create_user(
+            "excel.manager.a@optico.local",
+            "ManagerA@12345",
+            full_name="Excel Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.manager_b = User.objects.create_user(
+            "excel.manager.b@optico.local",
+            "ManagerB@12345",
+            full_name="Excel Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.admin = User.objects.create_superuser(
+            "excel.admin@optico.local",
+            "Admin@12345",
+            full_name="Excel Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+
+    def workbook_file(self, rows, headers=None):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Opening Stock"
+        sheet.append(list(headers or TEMPLATE_HEADERS))
+        for row in rows:
+            sheet.append(row)
+        for row_number in range(2, sheet.max_row + 1):
+            sheet.cell(row=row_number, column=1).number_format = "@"
+            sheet.cell(row=row_number, column=2).number_format = "@"
+        output = BytesIO()
+        workbook.save(output)
+        output.seek(0)
+        return SimpleUploadedFile(
+            "opening-stock.xlsx",
+            output.getvalue(),
+            content_type=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ),
+        )
+
+    def post_preview(self, rows, branch="XLA", retry_uuid=None):
+        data = {"branch": branch, "file": self.workbook_file(rows)}
+        if retry_uuid:
+            data["retry_uuid"] = retry_uuid
+        return self.client.post(
+            "/api/stock/imports/preview/", data, format="multipart"
+        )
+
+    def confirm_rows(self, preview):
+        return [
+            {
+                "row_number": row["row_number"],
+                "identifier": row["identifier"],
+                "variant_identifier": row["variant_identifier"],
+                "quantity": row["quantity"],
+            }
+            for row in preview.data["rows"]
+        ]
+
+    def confirm_payload(self, preview, **overrides):
+        payload = {
+            "branch": "XLA",
+            "retry_uuid": preview.data["retry_uuid"],
+            "reference": "XLS-OPEN-001",
+            "note": "Excel opening stock",
+            "rows": self.confirm_rows(preview),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_confirm(self, payload):
+        return self.client.post(
+            "/api/stock/imports/confirm/", payload, format="json"
+        )
+
+    def snapshot(self):
+        return {
+            "products": list(
+                Product.objects.order_by("id").values_list(
+                    "id", "sku", "barcode", "name", "is_active"
+                )
+            ),
+            "variants": list(
+                ProductVariant.objects.order_by("id").values_list(
+                    "id", "product_id", "sku", "barcode", "name", "is_active"
+                )
+            ),
+            "stock": list(
+                BranchStock.objects.order_by("id").values_list(
+                    "id",
+                    "branch_id",
+                    "product_id",
+                    "variant_id",
+                    "quantity_on_hand",
+                )
+            ),
+            "movements": list(
+                StockMovement.objects.order_by("id").values_list(
+                    "id",
+                    "branch_id",
+                    "product_id",
+                    "variant_id",
+                    "entry_type",
+                    "quantity_added",
+                    "balance_after",
+                    "actor_id",
+                    "reference",
+                    "note",
+                    "idempotency_key",
+                )
+            ),
+            "batches": list(
+                StockImportBatch.objects.order_by("id").values_list(
+                    "id",
+                    "retry_uuid",
+                    "branch_id",
+                    "actor_id",
+                    "fingerprint",
+                    "row_count",
+                )
+            ),
+            "batch_rows": list(
+                StockImportBatchRow.objects.order_by("id").values_list(
+                    "id",
+                    "batch_id",
+                    "row_number",
+                    "identifier",
+                    "variant_identifier",
+                    "quantity",
+                    "product_id",
+                    "variant_id",
+                    "stock_movement_id",
+                )
+            ),
+        }
+
+    def test_template_uses_text_columns_and_selected_branch(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        response = self.client.get(
+            "/api/stock/imports/template/", {"branch": "XLA"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("spreadsheetml", response["Content-Type"])
+        self.assertIn("XLA", response["Content-Disposition"])
+
+        workbook = load_workbook(BytesIO(response.content))
+        self.assertEqual(workbook.active.title, "Opening Stock")
+        self.assertEqual(
+            tuple(cell.value for cell in workbook.active[1]), TEMPLATE_HEADERS
+        )
+        for cell in ("A1", "A2", "B1", "B2"):
+            self.assertEqual(workbook.active[cell].number_format, "@")
+        self.assertIn("XLA - Excel A", workbook["Instructions"]["B2"].value)
+
+    def test_preview_reports_row_errors_and_writes_nothing(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        response = self.post_preview(
+            [
+                ["UNKNOWN-SKU", "", 1],
+                ["AMB-0001", "", 1],
+                [self.simple.sku, "", 2],
+                [self.simple.barcode, "", 3],
+                [self.new_simple.sku, "", 0],
+                [self.established.sku, "", 1],
+                [self.varied.sku, "", 1],
+            ]
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertFalse(response.data["can_confirm"])
+        self.assertEqual(response.data["branch"]["code"], "XLA")
+        self.assertEqual(response.data["row_count"], 7)
+        self.assertEqual(len(response.data["errors"]), response.data["error_count"])
+        rows = {row["row_number"]: row for row in response.data["rows"]}
+        self.assertEqual(
+            rows[2]["errors"][0]["message"],
+            "Item SKU / Barcode was not found in the catalog.",
+        )
+        self.assertIn("ambiguous", rows[3]["errors"][0]["message"])
+        self.assertIn("Duplicate item", rows[4]["errors"][0]["message"])
+        self.assertIn("Duplicate item", rows[5]["errors"][0]["message"])
+        self.assertIn("quantity", rows[6]["errors"][0]["message"].lower())
+        self.assertIn("already exists", rows[7]["errors"][0]["message"])
+        self.assertIn("variant", rows[8]["errors"][0]["field"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_preview_accepts_leading_zero_barcodes_and_exact_variants(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        response = self.post_preview(
+            [
+                [self.new_simple.barcode, "", 5],
+                [self.varied.sku, self.variant_black.barcode, 4],
+            ]
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertTrue(response.data["can_confirm"])
+        self.assertEqual(response.data["error_count"], 0)
+        first, second = response.data["rows"]
+        self.assertEqual(first["identifier"], "0003333333333")
+        self.assertEqual(first["proposed_quantity"], 5)
+        self.assertTrue(first["opening_stock_allowed"])
+        self.assertEqual(second["product"]["sku"], "XLS-VARIED")
+        self.assertEqual(second["variant"]["sku"], "XLS-VARIED-BLK")
+        self.assertEqual(second["proposed_quantity"], 4)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_valid_import_posts_once_and_retry_does_not_duplicate_stock(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        preview = self.post_preview(
+            [
+                [self.new_simple.barcode, "", 5],
+                [self.varied.sku, self.variant_black.barcode, 4],
+            ]
+        )
+        self.assertTrue(preview.data["can_confirm"], preview.data)
+        payload = self.confirm_payload(preview)
+
+        created = self.post_confirm(payload)
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertFalse(created.data["replayed"])
+        self.assertEqual(created.data["branch"]["code"], "XLA")
+        self.assertEqual(created.data["actor"], self.manager_a.email)
+        self.assertEqual(created.data["row_count"], 2)
+        self.assertEqual(len(created.data["rows"]), 2)
+
+        batch = StockImportBatch.objects.get(retry_uuid=payload["retry_uuid"])
+        self.assertEqual(batch.rows.count(), 2)
+        movements = StockMovement.objects.filter(entry_type="opening_stock")
+        self.assertEqual(movements.count(), 2)
+        self.assertEqual(
+            set(movements.values_list("idempotency_key", flat=True)),
+            {
+                movement_idempotency_key(payload["retry_uuid"], 2),
+                movement_idempotency_key(payload["retry_uuid"], 3),
+            },
+        )
+        self.assertEqual(
+            BranchStock.objects.get(
+                branch=self.branch_a,
+                product=self.new_simple,
+                variant__isnull=True,
+            ).quantity_on_hand,
+            5,
+        )
+        self.assertEqual(
+            BranchStock.objects.get(
+                branch=self.branch_a,
+                product=self.varied,
+                variant=self.variant_black,
+            ).quantity_on_hand,
+            4,
+        )
+        posted = self.snapshot()
+
+        replay = self.post_confirm(payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(replay.data["id"], created.data["id"])
+        self.assertEqual(self.snapshot(), posted)
+
+    def test_changed_retry_payload_conflicts_without_another_post(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        preview = self.post_preview([[self.new_simple.sku, "", 2]])
+        payload = self.confirm_payload(preview)
+        created = self.post_confirm(payload)
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        after_first = self.snapshot()
+
+        changed = dict(payload)
+        changed["rows"] = [
+            {**payload["rows"][0], "quantity": 3},
+        ]
+        conflict = self.post_confirm(changed)
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(self.snapshot(), after_first)
+
+    def test_invalid_confirmation_batch_leaves_catalog_and_stock_unchanged(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        before = self.snapshot()
+        response = self.post_confirm(
+            {
+                "branch": "XLA",
+                "retry_uuid": str(uuid.uuid4()),
+                "rows": [
+                    {
+                        "row_number": 2,
+                        "identifier": self.new_simple.barcode,
+                        "quantity": 2,
+                    },
+                    {
+                        "row_number": 3,
+                        "identifier": "NO-SUCH-ITEM",
+                        "quantity": 1,
+                    },
+                ],
+            }
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("rows", response.data)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_confirmation_revalidates_opening_stock_after_preview(self):
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        preview = self.post_preview([[self.new_simple.sku, "", 2]])
+        self.assertTrue(preview.data["can_confirm"])
+        BranchStock.objects.create(
+            branch=self.branch_a,
+            product=self.new_simple,
+            quantity_on_hand=1,
+        )
+        before = self.snapshot()
+
+        response = self.post_confirm(self.confirm_payload(preview))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("already exists", str(response.data))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_branch_permissions_are_enforced_for_all_import_endpoints(self):
+        before = self.snapshot()
+        payload = {
+            "branch": "XLA",
+            "retry_uuid": str(uuid.uuid4()),
+            "rows": [
+                {
+                    "row_number": 2,
+                    "identifier": self.new_simple.sku,
+                    "quantity": 1,
+                }
+            ],
+        }
+
+        self.authenticate("excel.staff.a@optico.local", "StaffA@12345")
+        self.assertEqual(
+            self.client.get(
+                "/api/stock/imports/template/", {"branch": "XLA"}
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.post_preview([[self.new_simple.sku, "", 1]]).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.post_confirm(payload).status_code, status.HTTP_403_FORBIDDEN
+        )
+
+        self.authenticate("excel.manager.b@optico.local", "ManagerB@12345")
+        self.assertEqual(
+            self.client.get(
+                "/api/stock/imports/template/", {"branch": "XLA"}
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.post_confirm(payload).status_code, status.HTTP_403_FORBIDDEN
+        )
+
+        self.authenticate("excel.manager.a@optico.local", "ManagerA@12345")
+        self.assertEqual(
+            self.client.get(
+                "/api/stock/imports/template/", {"branch": "XLB"}
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.post_preview(
+                [[self.new_simple.sku, "", 1]], branch="XLB"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self.authenticate("excel.admin@optico.local", "Admin@12345")
+        self.assertEqual(
+            self.client.get("/api/stock/imports/template/").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/stock/imports/template/", {"branch": "XLD"}
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/stock/imports/template/", {"branch": "XLB"}
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(self.snapshot(), before)

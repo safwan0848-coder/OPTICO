@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.db.models import Q, Sum
+from django.http import HttpResponse
 from rest_framework import generics, serializers, status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -50,6 +51,9 @@ from .serializers import (
     CustomerSerializer,
     PositiveWholeNumberField,
     PrescriptionSerializer,
+    StockImportBatchSerializer,
+    StockImportConfirmSerializer,
+    StockImportPreviewSerializer,
     customer_match_summary,
     ProductVariantSerializer,
     ProductSerializer,
@@ -72,6 +76,7 @@ from .serializers import (
     StockSerializer,
     UserSerializer,
 )
+from .excel_import_service import build_template
 from .order_service import deliver_order, transition_order
 from .return_service import create_customer_return
 from .transfer_service import (
@@ -750,6 +755,64 @@ class StockEntryView(APIView):
         movement, replayed = serializer.save()
         payload = dict(
             StockMovementSerializer(movement, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class StockImportTemplateView(APIView):
+    """Download the opening-stock workbook for one authorized active branch."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def get(self, request):
+        branch = resolve_stock_branch_for_write(
+            request.user, request.query_params.get("branch")
+        )
+        response = HttpResponse(
+            build_template(branch).getvalue(),
+            content_type=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ),
+        )
+        response["Content-Disposition"] = (
+            f'attachment; filename="opening-stock-{branch.code}.xlsx"'
+        )
+        return response
+
+
+class StockImportPreviewView(APIView):
+    """Validate an uploaded workbook and return a read-only preview."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request):
+        serializer = StockImportPreviewSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        return Response(serializer.validated_data["preview"])
+
+
+class StockImportConfirmView(APIView):
+    """Atomically post a revalidated opening-stock import batch."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request):
+        serializer = StockImportConfirmSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        batch, replayed = serializer.save()
+        payload = dict(
+            StockImportBatchSerializer(batch, context={"request": request}).data
         )
         payload["replayed"] = replayed
         return Response(

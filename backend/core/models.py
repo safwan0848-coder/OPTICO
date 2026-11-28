@@ -1128,3 +1128,69 @@ class StockTransferEvent(models.Model):
 
     def __str__(self):
         return f"{self.transfer.reference}: {self.from_status or '-'} -> {self.to_status}"
+
+
+class StockImportBatch(models.Model):
+    """One posted Excel opening-stock import with a stable retry identifier."""
+
+    retry_uuid = models.UUIDField(unique=True)
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="stock_import_batches"
+    )
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="stock_import_batches"
+    )
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    fingerprint = models.CharField(max_length=64)
+    row_count = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"Excel import {self.retry_uuid} ({self.branch.code})"
+
+
+class StockImportBatchRow(models.Model):
+    """One validated workbook row and its single auditable stock movement."""
+
+    batch = models.ForeignKey(
+        StockImportBatch, on_delete=models.PROTECT, related_name="rows"
+    )
+    row_number = models.PositiveIntegerField()
+    identifier = models.CharField(max_length=64)
+    variant_identifier = models.CharField(max_length=64, blank=True, default="")
+    quantity = models.PositiveIntegerField()
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="stock_import_rows"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="stock_import_rows",
+    )
+    stock_movement = models.OneToOneField(
+        StockMovement, on_delete=models.PROTECT, related_name="import_row"
+    )
+
+    class Meta:
+        ordering = ["row_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["batch", "row_number"],
+                name="uniq_stock_import_batch_row_number",
+            )
+        ]
+
+    @property
+    def item_label(self):
+        if self.variant_id:
+            return f"{self.product.name} · {self.variant.name} ({self.variant.sku})"
+        return f"{self.product.name} ({self.product.sku})"
+
+    def __str__(self):
+        return f"Row {self.row_number}: {self.item_label} +{self.quantity}"

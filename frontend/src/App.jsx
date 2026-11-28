@@ -18,6 +18,7 @@ import OrdersPage from "./pages/Orders";
 import OrderDetailsPage from "./pages/OrderDetails";
 import StockPage from "./pages/Stock";
 import StockEntryPage from "./pages/StockEntry";
+import StockImportPage from "./pages/StockImport";
 import StockHistoryPage from "./pages/StockHistory";
 import StockTransfersPage from "./pages/StockTransfers";
 import StockTransferFormPage from "./pages/StockTransferForm";
@@ -125,6 +126,10 @@ function AppRoutes() {
         <Route
           path="/stock/add"
           element={protect(<StockEntryPage />)}
+        />
+        <Route
+          path="/stock/import"
+          element={protect(<StockImportPage />)}
         />
         <Route
           path="/stock/history"
