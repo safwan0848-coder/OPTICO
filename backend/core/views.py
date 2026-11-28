@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from django.db.models import Q, Sum
 from rest_framework import generics, serializers, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -17,6 +17,7 @@ from .models import (
     Branch,
     BranchStock,
     Customer,
+    CustomerReturn,
     ENTRY_TYPE_CHOICES,
     ORDER_DELIVERED,
     ORDER_RECEIVED,
@@ -44,6 +45,8 @@ from .permissions import (
 from .serializers import (
     BranchSerializer,
     CustomerDuplicateCheckSerializer,
+    CustomerReturnSerializer,
+    CustomerReturnWriteSerializer,
     CustomerSerializer,
     PositiveWholeNumberField,
     PrescriptionSerializer,
@@ -70,6 +73,7 @@ from .serializers import (
     UserSerializer,
 )
 from .order_service import deliver_order, transition_order
+from .return_service import create_customer_return
 from .transfer_service import (
     approve_transfer,
     cancel_transfer,
@@ -546,7 +550,9 @@ class PosFinalizeView(APIView):
         )
         invoice = PosInvoice.objects.select_related(
             "branch", "customer", "sales_executive", "operator"
-        ).prefetch_related("lines", "payments").get(pk=invoice.pk)
+        ).prefetch_related(
+            "lines__order_line__order", "lines__customer_returns", "payments"
+        ).get(pk=invoice.pk)
         payload = invoice_payload(invoice, replayed=replayed)
         return Response(
             payload,
@@ -569,7 +575,9 @@ class PosInvoiceDetailView(APIView):
             PosInvoice.objects.select_related(
                 "branch", "customer", "sales_executive", "operator"
             )
-            .prefetch_related("lines", "payments")
+            .prefetch_related(
+            "lines__order_line__order", "lines__customer_returns", "payments"
+        )
             .filter(pk=pk, branch=branch)
             .first()
         )
@@ -598,7 +606,9 @@ class PosInvoicePaymentView(APIView):
             PosInvoice.objects.select_related(
                 "branch", "customer", "sales_executive", "operator"
             )
-            .prefetch_related("lines", "payments")
+            .prefetch_related(
+            "lines__order_line__order", "lines__customer_returns", "payments"
+        )
             .get(pk=invoice.pk)
         )
         return Response(
@@ -717,7 +727,9 @@ class OrderDeliverView(APIView):
         order, replayed = deliver_order(pk, branch, data, request.user)
         invoice = PosInvoice.objects.select_related(
             "branch", "customer", "sales_executive", "operator"
-        ).prefetch_related("lines", "payments").get(pk=order.invoice_id)
+        ).prefetch_related(
+            "lines__order_line__order", "lines__customer_returns", "payments"
+        ).get(pk=order.invoice_id)
         payload = dict(OrderSerializer(order, context={"request": request}).data)
         payload["invoice"] = invoice_payload(invoice, replayed=replayed)
         payload["replayed"] = replayed
@@ -769,6 +781,84 @@ class StockAdjustmentView(APIView):
                 status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
             ),
         )
+
+
+class CustomerReturnListCreateView(APIView):
+    """List branch-scoped returns or create one against an invoice line."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanPostStockEntry()]
+        return [IsAuthenticated()]
+
+    def get(self, request):
+        scope, branch_id = resolve_branch_filter(
+            request.user, request.query_params.get("branch")
+        )
+        queryset = CustomerReturn.objects.select_related(
+            "invoice", "invoice_line", "branch", "product", "variant", "actor"
+        )
+        if scope == "single":
+            queryset = queryset.filter(branch_id=branch_id)
+
+        raw_invoice = request.query_params.get("invoice") or self.kwargs.get("pk")
+        invoice_id = parse_positive_id(raw_invoice, "invoice")
+        if invoice_id is not None:
+            queryset = queryset.filter(invoice_id=invoice_id)
+        line_id = parse_positive_id(request.query_params.get("line"), "line")
+        if line_id is not None:
+            queryset = queryset.filter(invoice_line_id=line_id)
+        return Response(
+            CustomerReturnSerializer(queryset.order_by("-created_at", "-id"), many=True).data
+        )
+
+    def post(self, request, pk=None):
+        if pk is None:
+            raise NotFound(
+                "Create returns with POST /api/pos/invoices/{id}/returns/."
+            )
+        invoice = PosInvoice.objects.filter(pk=pk).first()
+        if invoice is None:
+            raise NotFound("Invoice not found.")
+        serializer = CustomerReturnWriteSerializer(
+            data=request.data, context={"request": request, "invoice": invoice}
+        )
+        serializer.is_valid(raise_exception=True)
+        record, replayed = create_customer_return(
+            invoice, serializer.validated_data, request.user
+        )
+        payload = dict(
+            CustomerReturnSerializer(
+                CustomerReturn.objects.select_related(
+                    "invoice", "invoice_line", "branch", "product", "variant", "actor"
+                ).get(pk=record.pk)
+            ).data
+        )
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+class CustomerReturnDetailView(APIView):
+    """Branch-scoped read of one recorded customer return."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        scope, branch_id = resolve_branch_filter(
+            request.user, request.query_params.get("branch")
+        )
+        queryset = CustomerReturn.objects.select_related(
+            "invoice", "invoice_line", "branch", "product", "variant", "actor"
+        )
+        if scope == "single":
+            queryset = queryset.filter(branch_id=branch_id)
+        record = queryset.filter(pk=pk).first()
+        if record is None:
+            raise NotFound("Customer return not found.")
+        return Response(CustomerReturnSerializer(record).data)
 
 
 class StockMovementHistoryView(generics.ListAPIView):

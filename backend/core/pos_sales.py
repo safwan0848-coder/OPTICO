@@ -37,6 +37,7 @@ from .pos_rules import (
     pos_rules,
 )
 from .serializers import validate_pos_sale_item
+from .return_service import line_return_state
 
 
 class PosRetryConflict(APIException):
@@ -88,8 +89,9 @@ def fingerprint(data, actor):
 
 
 def invoice_payload(invoice, replayed=False):
-    lines = [
-        {
+    def serialized_line(line):
+        return_state = line_return_state(line)
+        return {
             "id": line.pk,
             "product": line.product_id,
             "variant": line.variant_id,
@@ -104,9 +106,13 @@ def invoice_payload(invoice, replayed=False):
             "gst_amount": str(line.gst_amount),
             "line_total": str(line.line_total),
             "price_source": line.price_source,
+            "return_eligible": return_state["eligible"],
+            "returned_quantity": return_state["returned_quantity"],
+            "returnable_quantity": return_state["returnable_quantity"],
+            "return_eligibility_reason": return_state["eligibility_reason"],
         }
-        for line in invoice.lines.all()
-    ]
+
+    lines = [serialized_line(line) for line in invoice.lines.all()]
     payments = [
         {
             "id": payment.pk,

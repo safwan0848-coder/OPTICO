@@ -46,6 +46,21 @@ urlpatterns = [
         views.PosInvoicePaymentView.as_view(),
         name="pos-invoice-payment",
     ),
+    path(
+        "pos/invoices/<int:pk>/returns/",
+        views.CustomerReturnListCreateView.as_view(),
+        name="pos-invoice-return-create",
+    ),
+    path(
+        "customer-returns/",
+        views.CustomerReturnListCreateView.as_view(),
+        name="customer-return-list",
+    ),
+    path(
+        "customer-returns/<int:pk>/",
+        views.CustomerReturnDetailView.as_view(),
+        name="customer-return-detail",
+    ),
     path("orders/", views.OrderListView.as_view(), name="order-list"),
     path("orders/<int:pk>/", views.OrderDetailView.as_view(), name="order-detail"),
     path(

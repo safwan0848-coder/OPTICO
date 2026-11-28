@@ -14,6 +14,7 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from .branch_access import (
     resolve_customer_origin_branch_for_write,
+    resolve_invoice_branch_for_write,
     resolve_prescription_branch_for_write,
     resolve_stock_branch_for_write,
     resolve_transfer_branches_for_write,
@@ -21,6 +22,8 @@ from .branch_access import (
 from .models import (
     ADJUSTMENT_REASON_CHOICES,
     ALLOWED_ORDER_TRANSITIONS,
+    RETURN_CONDITION_CHOICES,
+    RETURN_REASON_CHOICES,
     Branch,
     BranchStock,
     Customer,
@@ -40,10 +43,13 @@ from .models import (
     ORDER_STATUS_CHOICES,
     STOCK_ENTRY_TYPE_CHOICES,
     TRANSFER_STATUS_CHOICES,
+    CustomerReturn,
     Order,
     OrderLine,
     OrderStatusEvent,
     PendingSourcing,
+    PosInvoice,
+    PosInvoiceLine,
     PosPayment,
     Prescription,
     Product,
@@ -64,6 +70,7 @@ from .pos_rules import (
     missing_pos_rules,
     pos_rules,
 )
+from .return_service import line_return_state
 
 logger = logging.getLogger(__name__)
 
@@ -1891,6 +1898,109 @@ class StockAdjustmentSerializer(serializers.Serializer):
                     raise serializers.ValidationError(
                         {"detail": "Stock changed concurrently; please retry."}
                     ) from exc
+
+
+class CustomerReturnWriteSerializer(serializers.Serializer):
+    """Validate one return against a finalized invoice line.
+
+    The selling branch is always taken from the invoice. A submitted branch is
+    only an explicit confirmation and can never move the return elsewhere.
+    Server-side eligibility and remaining quantities are rechecked under a row
+    lock by ``create_customer_return`` before anything is written.
+    """
+
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    line = serializers.PrimaryKeyRelatedField(queryset=PosInvoiceLine.objects.all())
+    quantity = PositiveWholeNumberField(min_value=1)
+    reason = serializers.ChoiceField(choices=RETURN_REASON_CHOICES)
+    condition = serializers.ChoiceField(choices=RETURN_CONDITION_CHOICES)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    retry_uuid = serializers.UUIDField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        invoice = self.context.get("invoice")
+        if request is None or invoice is None:
+            raise serializers.ValidationError("Invoice request context is required.")
+
+        invoice_line = attrs["line"]
+        if invoice_line.invoice_id != invoice.pk:
+            raise serializers.ValidationError(
+                {"line": "Select a line from this invoice."}
+            )
+
+        branch = resolve_invoice_branch_for_write(
+            request.user, invoice, attrs.get("branch")
+        )
+        state = line_return_state(invoice_line)
+        if not state["eligible"]:
+            raise serializers.ValidationError({"line": state["eligibility_reason"]})
+        if attrs["quantity"] > state["returnable_quantity"]:
+            raise serializers.ValidationError(
+                {
+                    "quantity": (
+                        f"Only {state['returnable_quantity']} of "
+                        f"{state['sold_quantity']} units remain eligible to return."
+                    )
+                }
+            )
+
+        attrs["invoice_line"] = attrs.pop("line")
+        attrs["branch"] = branch
+        attrs["reference"] = (attrs.get("reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        return attrs
+
+
+class CustomerReturnSerializer(serializers.ModelSerializer):
+    invoice = serializers.IntegerField(source="invoice_id", read_only=True)
+    invoice_number = serializers.CharField(source="invoice.invoice_number", read_only=True)
+    line = serializers.IntegerField(source="invoice_line_id", read_only=True)
+    line_number = serializers.IntegerField(source="invoice_line.line_number", read_only=True)
+    product_name = serializers.CharField(source="invoice_line.product_name", read_only=True)
+    variant_name = serializers.CharField(source="invoice_line.variant_name", read_only=True)
+    item = serializers.CharField(source="invoice_line.sku", read_only=True)
+    branch = BranchSerializer(read_only=True)
+    product = ProductSerializer(read_only=True)
+    variant = ProductVariantSerializer(read_only=True)
+    actor = serializers.CharField(source="actor.email", read_only=True)
+    actor_name = serializers.CharField(source="actor.full_name", read_only=True)
+    stock_movement = serializers.IntegerField(
+        source="stock_movement_id", read_only=True, allow_null=True
+    )
+
+    class Meta:
+        model = CustomerReturn
+        fields = [
+            "id",
+            "invoice",
+            "invoice_number",
+            "line",
+            "line_number",
+            "product_name",
+            "variant_name",
+            "item",
+            "branch",
+            "product",
+            "variant",
+            "actor",
+            "actor_name",
+            "quantity",
+            "reason",
+            "condition",
+            "reference",
+            "note",
+            "stock_movement",
+            "created_at",
+        ]
 
 
 def validate_pos_sale_item(product, variant):

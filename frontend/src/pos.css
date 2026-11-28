@@ -69,3 +69,59 @@
   cursor: not-allowed;
   opacity: 0.55;
 }
+
+/*
+ * Return receipt printing. The Stitch export uses window.print() directly;
+ * these scoped rules hide navigation and controls so only the audit record is
+ * printed. Values mirror the approved screen's surface tokens.
+ */
+.no-print {
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+  }
+
+  .app-shell .app-sidebar,
+  .app-shell .app-topbar,
+  .pos-page .no-print,
+  .pos-page *::-webkit-scrollbar {
+    display: none !important;
+  }
+
+  .app-shell,
+  .app-shell .app-main,
+  .app-content.app-content-pos,
+  .pos-page,
+  .pos-page main {
+    display: block !important;
+    width: 100% !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .pos-page .print-area {
+    padding: 0 !important;
+  }
+
+  .pos-page .shadow-sm,
+  .pos-page .shadow {
+    box-shadow: none !important;
+  }
+
+  .pos-page .print-area,
+  .pos-page .print-area * {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}

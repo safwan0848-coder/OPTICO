@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import api from "../api";
 import { getStoredUser } from "../auth";
 import AppShell from "../components/AppShell";
@@ -25,6 +25,7 @@ import {
   sellableItems,
 } from "../posHelpers";
 import { getPrescriptionCapabilities } from "../prescriptionHelpers";
+import { returnDisplayId } from "../customerReturnHelpers";
 
 const EMPTY_REGISTER = { name: "", phone: "", email: "", address: "", branch: "" };
 const EMPTY_DUPLICATES = { checked: false, exact: [], possible: [], acknowledged: false };
@@ -57,12 +58,16 @@ function initials(name) {
 
 export default function PosCheckoutPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const invoiceDeepLinkId = searchParams.get("invoice");
   const user = useMemo(() => getStoredUser(), []);
   const capabilities = getCustomerCapabilities(user);
   const prescriptionCapabilities = getPrescriptionCapabilities(user);
   const canLinkPrescriptions = prescriptionCapabilities.canView;
   const isSuperAdmin = Boolean(capabilities.isSuperAdmin || user?.is_superuser);
   const assignedBranchCode = user?.branch?.code || "";
+  const canRecordReturn =
+    isSuperAdmin || (user?.role === "manager" && Boolean(assignedBranchCode));
 
   const [branches, setBranches] = useState([]);
   const [branchCode, setBranchCode] = useState(assignedBranchCode);
@@ -110,6 +115,7 @@ export default function PosCheckoutPage() {
   const [finalizeError, setFinalizeError] = useState("");
   const [invoice, setInvoice] = useState(null);
   const [refreshingInvoice, setRefreshingInvoice] = useState(false);
+  const [invoiceReturns, setInvoiceReturns] = useState([]);
 
   const scanRef = useRef(null);
   const sellingBranchCode = isSuperAdmin ? branchCode : assignedBranchCode;
@@ -195,6 +201,49 @@ export default function PosCheckoutPage() {
       active = false;
     };
   }, [branchReady, isSuperAdmin, sellingBranchCode, navigate, user?.email]);
+
+  useEffect(() => {
+    if (!invoice?.id) {
+      setInvoiceReturns([]);
+      return undefined;
+    }
+    let active = true;
+    const params = { invoice: invoice.id };
+    if (isSuperAdmin && sellingBranchCode) params.branch = sellingBranchCode;
+    api
+      .get("/customer-returns/", { params })
+      .then(({ data }) => {
+        if (active) setInvoiceReturns(Array.isArray(data) ? data : data?.results || []);
+      })
+      .catch((err) => {
+        if (active && !handleUnauthorized(err, navigate)) setInvoiceReturns([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [invoice, isSuperAdmin, navigate, sellingBranchCode]);
+
+  useEffect(() => {
+    if (!invoiceDeepLinkId || !branchReady) return undefined;
+    let active = true;
+    const params = isSuperAdmin ? { branch: sellingBranchCode } : {};
+    api
+      .get(`/pos/invoices/${invoiceDeepLinkId}/`, { params })
+      .then(({ data }) => {
+        if (active) {
+          setInvoice(data);
+          setFinalizeError("");
+        }
+      })
+      .catch((err) => {
+        if (active && !handleUnauthorized(err, navigate)) {
+          setFinalizeError("The linked invoice could not be opened.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [branchReady, invoiceDeepLinkId, isSuperAdmin, navigate, sellingBranchCode]);
 
   useEffect(() => {
     if (!customer?.id || !branchReady || !canLinkPrescriptions) {
@@ -711,6 +760,24 @@ export default function PosCheckoutPage() {
     } finally {
       setRefreshingInvoice(false);
     }
+  }
+
+  function openReturnForm() {
+    if (!invoice?.id || !canRecordReturn) return;
+    const branchQuery =
+      isSuperAdmin && invoice.branch?.code
+        ? `?branch=${encodeURIComponent(invoice.branch.code)}`
+        : "";
+    navigate(`/pos/invoices/${invoice.id}/returns/new${branchQuery}`);
+  }
+
+  function openReturnDetails(record) {
+    if (!record?.id) return;
+    const branchQuery =
+      isSuperAdmin && record.branch?.code
+        ? `?branch=${encodeURIComponent(record.branch.code)}`
+        : "";
+    navigate(`/returns/${record.id}${branchQuery}`);
   }
 
   function startNewSale() {
@@ -1868,12 +1935,28 @@ export default function PosCheckoutPage() {
                       <span>Operator: <strong className="text-on-surface">{invoice.operator?.name}</strong></span>
                     </div>
                     <div className="flex flex-col gap-1">
-                      {invoice.lines.map((line) => (
-                        <div key={line.id} className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm font-body-sm text-body-sm">
-                          <span>{line.product_name || line.name}{line.variant_name ? ` · ${line.variant_name}` : ""} · {line.quantity} × {formatCurrency(line.unit_price)}</span>
-                          <strong className="font-mono text-on-surface">{formatCurrency(line.line_total)}</strong>
-                        </div>
-                      ))}
+                      {invoice.lines.map((line) => {
+                        const returnable = Number(line.returnable_quantity || 0);
+                        return (
+                          <div key={line.id} className="p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm font-body-sm text-body-sm">
+                            <div className="flex flex-col gap-0.5 min-w-0">
+                              <span>
+                                {line.product_name || line.name}
+                                {line.variant_name ? ` · ${line.variant_name}` : ""} · {line.quantity} × {formatCurrency(line.unit_price)}
+                              </span>
+                              <div className="flex items-center gap-space-xs font-label-sm text-label-sm">
+                                <span className={`px-1.5 py-0.5 rounded-full ${returnable > 0 ? "bg-secondary-fixed text-on-secondary-fixed" : "bg-surface-container-highest text-on-surface-variant"}`}>
+                                  {returnable > 0 ? `${returnable} returnable` : "No returns remaining"}
+                                </span>
+                                <span className="text-on-surface-variant">
+                                  {line.returned_quantity || 0} returned
+                                </span>
+                              </div>
+                            </div>
+                            <strong className="font-mono text-on-surface whitespace-nowrap">{formatCurrency(line.line_total)}</strong>
+                          </div>
+                        );
+                      })}
                     </div>
                     <div className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-1 font-body-md text-body-md">
                       <div className="flex justify-between"><span>Taxable value</span><strong>{formatCurrency(invoice.taxable_subtotal)}</strong></div>
@@ -1904,6 +1987,62 @@ export default function PosCheckoutPage() {
                           <strong className="font-mono text-on-surface">{formatCurrency(payment.amount)}</strong>
                         </div>
                       ))}
+                    </div>
+                    <div className="flex flex-col gap-space-xs">
+                      <div className="flex items-center justify-between gap-space-sm flex-wrap">
+                        <div className="flex items-center gap-space-sm">
+                          <h4 className="font-label-md text-label-md font-semibold text-on-surface mb-0">
+                            Customer Returns
+                          </h4>
+                          <span className="px-space-xs py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                            {invoiceReturns.length} recorded
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={openReturnForm}
+                          disabled={!canRecordReturn}
+                          className="h-9 px-space-md rounded-lg bg-secondary text-on-secondary font-label-md text-label-md font-semibold inline-flex items-center gap-1.5"
+                          title={
+                            canRecordReturn
+                              ? "Record a return against an invoice line"
+                              : "Only Shop Managers and Super Admin can record returns"
+                          }
+                        >
+                          <span className="material-symbols-outlined text-[18px]">assignment_return</span>
+                          Record Return
+                        </button>
+                      </div>
+                      {!canRecordReturn && (
+                        <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">
+                          Return records are read-only for your role. A Shop Manager or Super Admin must record the return.
+                        </p>
+                      )}
+                      {invoiceReturns.length === 0 ? (
+                        <div className="p-space-sm rounded-lg bg-surface-container-low font-body-sm text-body-sm text-on-surface-variant">
+                          No returns have been recorded against this invoice.
+                        </div>
+                      ) : (
+                        invoiceReturns.map((entry) => (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            onClick={() => openReturnDetails(entry)}
+                            className="w-full p-space-sm rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm text-left hover:bg-surface-container transition-colors"
+                          >
+                            <span className="flex flex-col gap-0.5 min-w-0">
+                              <span className="font-semibold text-on-surface">
+                                {returnDisplayId(entry)} · {entry.product_name}
+                                {entry.variant_name ? ` · ${entry.variant_name}` : ""}
+                              </span>
+                              <span className="font-label-sm text-label-sm text-on-surface-variant">
+                                {entry.quantity} unit{entry.quantity === 1 ? "" : "s"} · {entry.reason.replaceAll("_", " ")} · {entry.condition.replaceAll("_", " ")}
+                              </span>
+                            </span>
+                            <span className="material-symbols-outlined text-[18px] text-secondary shrink-0">chevron_right</span>
+                          </button>
+                        ))
+                      )}
                     </div>
                     {Number(invoice.balance) > 0 ? (
                       <div className="p-space-md rounded-xl bg-surface-container-low flex flex-col gap-space-sm">

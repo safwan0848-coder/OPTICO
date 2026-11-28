@@ -5,6 +5,8 @@ import { clearSession, getToken, updateStoredUser } from "./auth";
 import CatalogPage from "./pages/Catalog";
 import CustomerDetailsPage from "./pages/CustomerDetails";
 import CustomerFormPage from "./pages/CustomerForm";
+import CustomerReturnDetailsPage from "./pages/CustomerReturnDetails";
+import CustomerReturnFormPage from "./pages/CustomerReturnForm";
 import CustomersPage from "./pages/Customers";
 import LoginPage from "./pages/Login";
 import PrescriptionDetailsPage from "./pages/PrescriptionDetails";
@@ -95,6 +97,14 @@ function AppRoutes() {
         <Route
           path="/pos"
           element={protect(<PosCheckoutPage />)}
+        />
+        <Route
+          path="/pos/invoices/:invoiceId/returns/new"
+          element={protect(<CustomerReturnFormPage />)}
+        />
+        <Route
+          path="/returns/:id"
+          element={protect(<CustomerReturnDetailsPage />)}
         />
         <Route
           path="/orders"

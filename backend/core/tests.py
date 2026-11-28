@@ -12,6 +12,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
 from django.test import TestCase
 from django.test.utils import override_settings
+from django.utils import timezone
 from PIL import Image
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -35,6 +36,7 @@ from .models import (
     PosPaymentBatch,
     PosPayment,
     Customer,
+    CustomerReturn,
     Prescription,
     Product,
     ProductImage,
@@ -4087,6 +4089,7 @@ class StockAdjustmentApiTests(APITestCase):
         self.assertEqual(different_actor.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(self.snapshot(), after_first)
 
+
     def test_invalid_retry_identifier_is_rejected_without_writes(self):
         self.authenticate_manager()
         before = self.snapshot()
@@ -4153,3 +4156,410 @@ class StockAdjustmentApiTests(APITestCase):
         searched = self.client.get("/api/stock/movements/", {"q": "damage"})
         self.assertEqual(len(searched.data), 1)
         self.assertEqual(searched.data[0]["branch"]["code"], "ADJA")
+
+
+class CustomerReturnApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="CRA", name="Return Branch A")
+        cls.branch_b = Branch.objects.create(code="CRB", name="Return Branch B")
+        cls.product = Product.objects.create(
+            sku="RET-SIMPLE",
+            barcode="8907777777777",
+            name="Return QA Frame",
+            sell_price=Decimal("500.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        cls.external_product = Product.objects.create(
+            sku="RET-EXTERNAL",
+            barcode="8907777777778",
+            name="Return QA External Lens",
+            sell_price=Decimal("1000.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        cls.customer = Customer.objects.create(
+            name="Return QA Customer",
+            phone="9000000201",
+            originating_branch=cls.branch_a,
+            created_by=cls.manager_seed("return.seed@optico.local"),
+            updated_by=User.objects.get(email="return.seed@optico.local"),
+        )
+        cls.manager_a = cls.manager_seed("return.manager.a@optico.local")
+        cls.manager_b = User.objects.create_user(
+            "return.manager.b@optico.local",
+            "ReturnManagerB@12345",
+            full_name="Return Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.staff_a = User.objects.create_user(
+            "return.staff.a@optico.local",
+            "ReturnStaffA@12345",
+            full_name="Return Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "return.admin@optico.local",
+            "ReturnAdmin@12345",
+            full_name="Return Super Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    @classmethod
+    def manager_seed(cls, email):
+        return User.objects.create_user(
+            email,
+            "ReturnManagerA@12345",
+            full_name="Return Seed Manager",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.manager_a)
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    def create_invoice(self, *, quantity, on_hand, product=None, branch=None):
+        product = product or self.product
+        branch = branch or self.branch_a
+        invoice_number = f"RET-{uuid.uuid4().hex[:12]}"
+        invoice = PosInvoice.objects.create(
+            invoice_number=invoice_number,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="f" * 64,
+            branch=branch,
+            customer=self.customer,
+            sales_executive=self.manager_a,
+            operator=self.manager_a,
+            status=PosInvoice.STATUS_PAID,
+            taxable_subtotal=Decimal("500.00") * quantity,
+            gst_amount=Decimal("0.00"),
+            round_off=Decimal("0.00"),
+            total=Decimal("500.00") * quantity,
+            paid=Decimal("500.00") * quantity,
+            rules_snapshot={},
+        )
+        line = PosInvoiceLine.objects.create(
+            invoice=invoice,
+            product=product,
+            line_number=1,
+            product_name=product.name,
+            sku=product.sku,
+            barcode=product.barcode,
+            quantity=quantity,
+            unit_price=Decimal("500.00"),
+            gst_rate=Decimal("0.00"),
+            taxable_value=Decimal("500.00") * quantity,
+            gst_amount=Decimal("0.00"),
+            line_total=Decimal("500.00") * quantity,
+            price_source="product",
+        )
+        stock, _ = BranchStock.objects.get_or_create(
+            branch=branch,
+            product=product,
+            variant=None,
+            defaults={"quantity_on_hand": on_hand},
+        )
+        stock.quantity_on_hand = on_hand
+        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+        StockMovement.objects.create(
+            branch=branch,
+            product=product,
+            entry_type="sale_deduction",
+            quantity_added=0,
+            quantity_removed=quantity,
+            balance_before=on_hand + quantity,
+            balance_after=on_hand,
+            reference=invoice_number,
+            note=f"Finalized POS sale {invoice_number}, line 1.",
+            actor=self.manager_a,
+            idempotency_key=f"sale:{uuid.uuid4()}",
+        )
+        batch = PosPaymentBatch.objects.create(
+            invoice=invoice,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="p" * 64,
+            kind=PosPaymentBatch.KIND_SALE,
+        )
+        PosPayment.objects.create(
+            batch=batch,
+            invoice=invoice,
+            branch=branch,
+            method=PosPayment.METHOD_CASH,
+            amount=Decimal("500.00") * quantity,
+            collected_by=self.manager_a,
+        )
+        return invoice, line, stock
+
+    def make_external_order(self, invoice, line, delivered=False):
+        order = Order.objects.create(
+            branch=invoice.branch,
+            invoice=invoice,
+            customer=self.customer,
+            sales_executive=self.manager_a,
+            created_by=self.manager_a,
+            status=ORDER_DELIVERED if delivered else ORDER_AWAITING_SOURCING,
+            delivered_at=timezone.now() if delivered else None,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="o" * 64,
+        )
+        order_line = OrderLine.objects.create(
+            order=order,
+            invoice_line=line,
+            line_number=line.line_number,
+            product=line.product,
+            quantity=line.quantity,
+            fulfillment=FULFILLMENT_EXTERNAL,
+            sourced_stock_posted=delivered,
+        )
+        PendingSourcing.objects.create(
+            branch=invoice.branch,
+            order=order,
+            order_line=order_line,
+            status=ORDER_DELIVERED if delivered else ORDER_AWAITING_SOURCING,
+            received_at=timezone.now() if delivered else None,
+            received_quantity=line.quantity if delivered else 0,
+            created_by=self.manager_a,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="s" * 64,
+        )
+        return order, order_line
+
+    def return_payload(self, line, **overrides):
+        payload = {
+            "line": line.pk,
+            "quantity": 1,
+            "reason": "changed_mind",
+            "condition": "resellable",
+            "reference": "RET-CUSTOMER-1",
+            "note": "Synthetic customer return",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_return(self, invoice, payload):
+        return self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/returns/", payload, format="json"
+        )
+
+    def test_resellable_return_restores_one_unit_replay_safely(self):
+        invoice, line, stock = self.create_invoice(quantity=2, on_hand=3)
+        original_total = invoice.total
+        original_paid = invoice.paid
+        payload = self.return_payload(line)
+
+        response = self.post_return(invoice, payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertFalse(response.data["replayed"])
+        self.assertEqual(response.data["invoice"], invoice.pk)
+        self.assertEqual(response.data["line"], line.pk)
+        self.assertEqual(response.data["branch"]["code"], "CRA")
+        self.assertEqual(response.data["quantity"], 1)
+        self.assertEqual(response.data["reason"], "changed_mind")
+        self.assertEqual(response.data["condition"], "resellable")
+        self.assertEqual(response.data["actor"], self.manager_a.email)
+        self.assertIsNotNone(response.data["stock_movement"])
+
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 4)
+        movement = StockMovement.objects.get(entry_type="customer_return")
+        self.assertEqual(movement.quantity_added, 1)
+        self.assertEqual(movement.quantity_removed, 0)
+        self.assertEqual(movement.balance_before, 3)
+        self.assertEqual(movement.balance_after, 4)
+        self.assertEqual(movement.product_id, self.product.pk)
+        self.assertIsNone(movement.variant_id)
+        self.assertEqual(movement.adjustment_reason, "changed_mind")
+        self.assertEqual(movement.reference, invoice.invoice_number)
+        self.assertEqual(movement.actor_id, self.manager_a.pk)
+
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.total, original_total)
+        self.assertEqual(invoice.paid, original_paid)
+        self.assertEqual(PosPayment.objects.count(), 1)
+
+        detail = self.client.get(f"/api/pos/invoices/{invoice.pk}/")
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        returned_line = detail.data["lines"][0]
+        self.assertEqual(returned_line["returned_quantity"], 1)
+        self.assertEqual(returned_line["returnable_quantity"], 1)
+        self.assertTrue(returned_line["return_eligible"])
+
+        replay = self.post_return(invoice, payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(replay.data["id"], response.data["id"])
+        self.assertEqual(CustomerReturn.objects.count(), 1)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="customer_return").count(), 1
+        )
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 4)
+
+    def test_non_resellable_return_is_recorded_without_stock_increase(self):
+        invoice, line, stock = self.create_invoice(quantity=1, on_hand=2)
+        response = self.post_return(
+            invoice,
+            self.return_payload(
+                line,
+                condition="non_resellable",
+                reason="defective",
+                note="Synthetic damaged return",
+            ),
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["condition"], "non_resellable")
+        self.assertIsNone(response.data["stock_movement"])
+
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 2)
+        self.assertEqual(CustomerReturn.objects.count(), 1)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="customer_return").count(), 0
+        )
+
+    def test_cumulative_return_limit_is_enforced_from_sold_quantity(self):
+        invoice, line, stock = self.create_invoice(quantity=2, on_hand=3)
+        first = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+
+        over_return = self.post_return(
+            invoice, self.return_payload(line, quantity=2)
+        )
+        self.assertEqual(over_return.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("quantity", over_return.data)
+        self.assertIn("1", str(over_return.data["quantity"]))
+
+        second = self.post_return(
+            invoice, self.return_payload(line, condition="non_resellable")
+        )
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
+
+        exhausted = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(exhausted.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(CustomerReturn.objects.count(), 2)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="customer_return").count(), 1
+        )
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 4)
+
+        detail = self.client.get(f"/api/pos/invoices/{invoice.pk}/")
+        self.assertEqual(detail.data["lines"][0]["returnable_quantity"], 0)
+
+    def test_externally_sourced_line_is_ineligible_until_delivered(self):
+        invoice, line, stock = self.create_invoice(
+            quantity=1, on_hand=0, product=self.external_product
+        )
+        order, order_line = self.make_external_order(invoice, line, delivered=False)
+
+        before = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(before.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("until delivered", str(before.data["line"]))
+
+        order.status = ORDER_DELIVERED
+        order.delivered_at = timezone.now()
+        order.save(update_fields=["status", "delivered_at"])
+        order_line.sourced_stock_posted = True
+        order_line.save(update_fields=["sourced_stock_posted"])
+        sourcing = PendingSourcing.objects.get(order_line=order_line)
+        sourcing.status = ORDER_DELIVERED
+        sourcing.received_at = timezone.now()
+        sourcing.received_quantity = line.quantity
+        sourcing.save(
+            update_fields=["status", "received_at", "received_quantity"]
+        )
+
+        after = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(after.status_code, status.HTTP_201_CREATED, after.data)
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 1)
+
+    def test_branch_and_role_permissions_use_the_original_selling_branch(self):
+        invoice, line, stock = self.create_invoice(quantity=2, on_hand=3)
+
+        self.authenticate(self.staff_a)
+        staff_write = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(staff_write.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.manager_b)
+        other_branch = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(other_branch.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.manager_a)
+        override = self.post_return(
+            invoice, self.return_payload(line, branch="CRB")
+        )
+        self.assertEqual(override.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.authenticate(self.admin)
+        wrong_branch = self.post_return(
+            invoice, self.return_payload(line, branch="CRB")
+        )
+        self.assertEqual(wrong_branch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("branch", wrong_branch.data)
+
+        approved = self.post_return(
+            invoice,
+            self.return_payload(line, branch="CRA", reference="RET-HQ-APPROVED"),
+        )
+        self.assertEqual(approved.status_code, status.HTTP_201_CREATED, approved.data)
+        self.assertEqual(approved.data["branch"]["code"], "CRA")
+
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 4)
+        self.assertEqual(CustomerReturn.objects.count(), 1)
+
+    def test_retry_conflict_and_foreign_line_are_rejected(self):
+        invoice, line, stock = self.create_invoice(quantity=2, on_hand=3)
+        other_invoice, other_line, _ = self.create_invoice(quantity=1, on_hand=1)
+        key = str(uuid.uuid4())
+        first = self.post_return(
+            invoice, self.return_payload(line, retry_uuid=key)
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        after_first = CustomerReturn.objects.count()
+
+        foreign_line = self.post_return(invoice, self.return_payload(other_line))
+        self.assertEqual(foreign_line.status_code, status.HTTP_400_BAD_REQUEST)
+
+        conflicting = self.post_return(
+            invoice,
+            self.return_payload(
+                line, retry_uuid=key, note="Changed retry details", reference="RET-X"
+            ),
+        )
+        self.assertEqual(conflicting.status_code, status.HTTP_409_CONFLICT)
+
+        self.authenticate(self.admin)
+        different_actor = self.post_return(invoice, self.return_payload(line, retry_uuid=key))
+        self.assertEqual(different_actor.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(CustomerReturn.objects.count(), after_first)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type="customer_return").count(), 1
+        )
+        self.assertEqual(other_invoice.lines.count(), 1)
+
+    def test_return_list_and_detail_are_branch_scoped(self):
+        invoice, line, _ = self.create_invoice(quantity=1, on_hand=1)
+        created = self.post_return(invoice, self.return_payload(line))
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+
+        own_list = self.client.get("/api/customer-returns/")
+        self.assertEqual(own_list.status_code, status.HTTP_200_OK, own_list.data)
+        self.assertEqual([row["id"] for row in own_list.data], [created.data["id"]])
+
+        self.authenticate(self.manager_b)
+        other_list = self.client.get("/api/customer-returns/")
+        self.assertEqual(other_list.data, [])
+        hidden = self.client.get(f"/api/customer-returns/{created.data['id']}/")
+        self.assertEqual(hidden.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.authenticate(self.admin)
+        admin_list = self.client.get("/api/customer-returns/", {"branch": "CRA"})
+        self.assertEqual(admin_list.status_code, status.HTTP_200_OK, admin_list.data)
+        self.assertEqual([row["id"] for row in admin_list.data], [created.data["id"]])

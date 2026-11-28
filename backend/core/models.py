@@ -22,6 +22,7 @@ ENTRY_SALE = "sale_deduction"
 ENTRY_TRANSFER_OUT = "transfer_out"
 ENTRY_TRANSFER_IN = "transfer_in"
 ENTRY_ADJUSTMENT = "stock_adjustment"
+ENTRY_CUSTOMER_RETURN = "customer_return"
 ENTRY_TYPE_CHOICES = [
     (ENTRY_OPENING, "Opening Stock"),
     (ENTRY_RECEIVED, "Stock Received"),
@@ -29,6 +30,7 @@ ENTRY_TYPE_CHOICES = [
     (ENTRY_TRANSFER_OUT, "Stock Transfer Out"),
     (ENTRY_TRANSFER_IN, "Stock Transfer In"),
     (ENTRY_ADJUSTMENT, "Stock Adjustment"),
+    (ENTRY_CUSTOMER_RETURN, "Customer Return"),
 ]
 _ADJUSTMENT_REASON_DAMAGE = "damage"
 _ADJUSTMENT_REASON_COUNT_MISMATCH = "count_mismatch"
@@ -38,11 +40,28 @@ ADJUSTMENT_REASON_CHOICES = [
     (_ADJUSTMENT_REASON_COUNT_MISMATCH, "Count Mismatch"),
     (_ADJUSTMENT_REASON_CORRECTION, "Correction"),
 ]
+RETURN_REASON_CHANGED_MIND = "changed_mind"
+RETURN_REASON_DEFECTIVE = "defective"
+RETURN_REASON_WRONG_ITEM = "wrong_item"
+RETURN_REASON_OTHER = "other"
+RETURN_REASON_CHOICES = [
+    (RETURN_REASON_CHANGED_MIND, "Changed Mind"),
+    (RETURN_REASON_DEFECTIVE, "Defective Item"),
+    (RETURN_REASON_WRONG_ITEM, "Wrong Item"),
+    (RETURN_REASON_OTHER, "Other"),
+]
+RETURN_CONDITION_RESELLABLE = "resellable"
+RETURN_CONDITION_NON_RESELLABLE = "non_resellable"
+RETURN_CONDITION_CHOICES = [
+    (RETURN_CONDITION_RESELLABLE, "Resellable"),
+    (RETURN_CONDITION_NON_RESELLABLE, "Non-resellable"),
+]
 _MANUAL_ENTRY_EXCLUSIONS = {
     ENTRY_SALE,
     ENTRY_TRANSFER_OUT,
     ENTRY_TRANSFER_IN,
     ENTRY_ADJUSTMENT,
+    ENTRY_CUSTOMER_RETURN,
 }
 STOCK_ENTRY_TYPE_CHOICES = [
     choice for choice in ENTRY_TYPE_CHOICES if choice[0] not in _MANUAL_ENTRY_EXCLUSIONS
@@ -543,6 +562,64 @@ class PosInvoiceLine(models.Model):
                 fields=["invoice", "line_number"], name="uniq_invoice_line_number"
             )
         ]
+
+
+class CustomerReturn(models.Model):
+    """One retry-safe customer return against an exact finalized sale line.
+
+    The invoice and its payment records are never mutated. A resellable return
+    links to one positive stock movement; a non-resellable return is recorded
+    without creating any sellable-stock movement.
+    """
+
+    invoice = models.ForeignKey(
+        PosInvoice, on_delete=models.PROTECT, related_name="customer_returns"
+    )
+    invoice_line = models.ForeignKey(
+        PosInvoiceLine, on_delete=models.PROTECT, related_name="customer_returns"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="customer_returns"
+    )
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="customer_returns"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="customer_returns",
+    )
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="customer_returns"
+    )
+    quantity = models.PositiveIntegerField()
+    reason = models.CharField(max_length=32, choices=RETURN_REASON_CHOICES)
+    condition = models.CharField(max_length=24, choices=RETURN_CONDITION_CHOICES)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    stock_movement = models.OneToOneField(
+        StockMovement,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="customer_return",
+    )
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "-created_at"]),
+            models.Index(fields=["invoice", "invoice_line"]),
+        ]
+
+    def __str__(self):
+        item = self.variant.sku if self.variant_id else self.product.sku
+        return f"Return {self.pk} - {self.invoice.invoice_number} / {item} x{self.quantity}"
 
 
 class PosPayment(models.Model):

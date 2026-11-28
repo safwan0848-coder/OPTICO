@@ -89,6 +89,49 @@ def resolve_stock_branch_for_write(user, raw_branch):
     return branch
 
 
+def resolve_invoice_branch_for_write(user, invoice, raw_branch=None):
+    """Use the invoice's original selling branch for an invoice-linked write.
+
+    Branch users may only act on invoices owned by their assigned, active
+    branch. Super Admin may act on any invoice but, when a branch is supplied,
+    it must name the invoice's original selling branch. A submitted branch can
+    never move the return to another branch.
+    """
+    if not user.is_authenticated:
+        raise PermissionDenied("Authentication is required.")
+
+    raw = "" if raw_branch is None else str(raw_branch).strip()
+    branch = invoice.branch
+
+    if not user.can_view_all_branches:
+        if raw.lower() == "all":
+            raise PermissionDenied("You may only access your assigned branch.")
+        submitted = _find_branch(raw) if raw else None
+        if submitted is not None and submitted.pk != user.branch_id:
+            raise PermissionDenied("You may only access your assigned branch.")
+        if not user.branch_id or user.branch_id != branch.pk:
+            raise PermissionDenied(
+                "You may only act on invoices at your assigned branch."
+            )
+        assigned = Branch.objects.filter(pk=user.branch_id).first()
+        if assigned is None or not assigned.is_active:
+            raise PermissionDenied("Your branch is not active.")
+        return branch
+
+    if raw and raw.lower() != "all":
+        submitted = _find_branch(raw)
+        if submitted is None:
+            raise NotFound("Branch not found.")
+        if submitted.pk != branch.pk:
+            raise ValidationError(
+                {"branch": "A return must use the invoice's original selling branch."}
+            )
+
+    if not branch.is_active:
+        raise PermissionDenied("The invoice branch is not active.")
+    return branch
+
+
 def resolve_customer_origin_branch_for_write(user, raw_branch):
     """Resolve the originating branch for a shared customer write.
 
