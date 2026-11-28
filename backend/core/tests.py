@@ -4,13 +4,15 @@ from decimal import Decimal
 from io import BytesIO
 import json
 import tempfile
+import threading
+import time
 import uuid
 from unittest.mock import patch
 
 from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import transaction
-from django.test import TestCase
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.test import TestCase, TransactionTestCase
 from django.test.utils import override_settings
 from django.utils import timezone
 from PIL import Image
@@ -21,6 +23,7 @@ from rest_framework.test import APITestCase
 from .models import (
     Branch,
     BranchStock,
+    CatalogBarcode,
     FULFILLMENT_EXTERNAL,
     ORDER_AWAITING_SOURCING,
     ORDER_DELIVERED,
@@ -59,7 +62,13 @@ from .models import (
     ROLE_STAFF,
     ROLE_SUPER_ADMIN,
 )
-from .excel_import_service import TEMPLATE_HEADERS, movement_idempotency_key
+from .barcode_service import assign_generated_barcode
+from .code128 import code128_svg, decode_svg
+from .excel_import_service import (
+    TEMPLATE_HEADERS,
+    movement_idempotency_key,
+    resolve_item,
+)
 
 
 class MilestoneOneAuthTests(APITestCase):
@@ -532,7 +541,7 @@ class ProductCatalogApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("barcode", response.data)
 
-    def test_blank_barcode_can_be_used_more_than_once(self):
+    def test_blank_barcode_is_generated_and_distinct(self):
         self.authenticate("admin@optico.local", "Admin@12345")
         first = self.client.post(
             "/api/products/", self.product_payload(barcode=""), format="json"
@@ -544,7 +553,9 @@ class ProductCatalogApiTests(APITestCase):
         )
         self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
         self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
-        self.assertIsNone(first.data["barcode"])
+        self.assertTrue(first.data["barcode"])
+        self.assertTrue(second.data["barcode"])
+        self.assertNotEqual(first.data["barcode"], second.data["barcode"])
 
     def test_super_admin_can_edit_product_without_changing_stock(self):
         self.authenticate("admin@optico.local", "Admin@12345")
@@ -5488,4 +5499,334 @@ class VendorPurchaseApiTests(APITestCase):
             with_branch.status_code, status.HTTP_201_CREATED, with_branch.data
         )
         self.assertEqual(with_branch.data["branch_code"], "VPA")
+
+
+class BarcodeGenerationApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch = Branch.objects.create(code="BC", name="Barcode Branch")
+        cls.admin = User.objects.create_superuser(
+            "barcode.admin@optico.local",
+            "Admin@12345",
+            full_name="Barcode Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.staff = User.objects.create_user(
+            "barcode.staff@optico.local",
+            "StaffA@12345",
+            full_name="Barcode Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch,
+        )
+
+    def authenticate(self, user):
+        self.client.force_authenticate(user=user)
+
+    def payload(self, **overrides):
+        data = {
+            "name": "Barcode Frame",
+            "sku": "BARCODE-FRAME",
+            "barcode": "",
+            "category": "Frames",
+            "brand": "Synthetic QA",
+            "sell_price": "1250.00",
+            "gst_rate": "5.00",
+            "is_active": True,
+        }
+        data.update(overrides)
+        return data
+
+    def create_product(self, **overrides):
+        self.authenticate(self.admin)
+        response = self.client.post("/api/products/", self.payload(**overrides), format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        return response.data
+
+    def detail(self, product_id):
+        response = self.client.get(f"/api/products/{product_id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        return response.data
+
+    def test_blank_product_barcode_is_generated_server_side_and_stable(self):
+        created = self.create_product()
+        code = created["barcode"]
+        self.assertTrue(code.startswith("1"))
+        self.assertEqual(len(code), 13)
+        self.assertEqual(
+            CatalogBarcode.objects.get(product_id=created["id"]).code_key,
+            code.casefold(),
+        )
+        self.assertEqual(self.detail(created["id"])["barcode"], code)
+
+        self.authenticate(self.admin)
+        patched = self.client.patch(
+            f"/api/products/{created['id']}/", {"name": "Renamed Barcode Frame"}, format="json"
+        )
+        self.assertEqual(patched.status_code, status.HTTP_200_OK, patched.data)
+        self.assertEqual(patched.data["barcode"], code)
+        self.assertEqual(self.detail(created["id"])["barcode"], code)
+
+    def test_supplier_barcodes_keep_leading_zeros_and_survive_edits(self):
+        variants = [
+            {
+                "name": "Black",
+                "sku": "BARCODE-BLK",
+                "barcode": "0002220001",
+                "attributes": {"color": "Black"},
+                "sell_price": "1250.00",
+                "gst_rate": "5.00",
+                "is_active": True,
+            },
+            {
+                "name": "Blue",
+                "sku": "BARCODE-BLU",
+                "barcode": "",
+                "attributes": {"color": "Blue"},
+                "sell_price": "1299.00",
+                "gst_rate": "5.00",
+                "is_active": True,
+            },
+        ]
+        created = self.create_product(
+            sku="SUPPLIER-PARENT", barcode="0001110009", variants=json.dumps(variants)
+        )
+        self.assertEqual(created["barcode"], "0001110009")
+        rows = self.detail(created["id"])["saved_variants"]
+        self.assertEqual(rows[0]["barcode"], "0002220001")
+        self.assertTrue(rows[1]["barcode"].startswith("2"))
+        self.assertNotEqual(rows[0]["barcode"], rows[1]["barcode"])
+
+        self.authenticate(self.admin)
+        patched = self.client.patch(
+            f"/api/products/{created['id']}/",
+            {"name": "Edited supplier frame", "variants": rows},
+            format="json",
+        )
+        self.assertEqual(patched.status_code, status.HTTP_200_OK, patched.data)
+        after = self.detail(created["id"])
+        self.assertEqual(after["barcode"], "0001110009")
+        self.assertEqual([row["barcode"] for row in after["saved_variants"]], [
+            "0002220001",
+            rows[1]["barcode"],
+        ])
+
+    def test_new_variant_gets_its_own_generated_code_without_changing_existing(self):
+        created = self.create_product(
+            sku="ADD-VARIANT-PARENT",
+            barcode="0003330009",
+            variants=json.dumps([
+                {
+                    "name": "Existing",
+                    "sku": "ADD-VARIANT-EXISTING",
+                    "barcode": "0003330001",
+                    "attributes": {"color": "Grey"},
+                    "sell_price": "1000.00",
+                    "gst_rate": "5.00",
+                    "is_active": True,
+                }
+            ]),
+        )
+        rows = self.detail(created["id"])["saved_variants"]
+        new_row = {
+            "name": "New",
+            "sku": "ADD-VARIANT-NEW",
+            "barcode": "",
+            "attributes": {"color": "Gold"},
+            "sell_price": "1100.00",
+            "gst_rate": "5.00",
+            "is_active": True,
+        }
+        self.authenticate(self.admin)
+        patched = self.client.patch(
+            f"/api/products/{created['id']}/",
+            {"variants": rows + [new_row]},
+            format="json",
+        )
+        self.assertEqual(patched.status_code, status.HTTP_200_OK, patched.data)
+        after = self.detail(created["id"])["saved_variants"]
+        self.assertEqual(len(after), 2)
+        self.assertEqual(after[0]["barcode"], "0003330001")
+        self.assertTrue(after[1]["barcode"].startswith("2"))
+        self.assertEqual(
+            CatalogBarcode.objects.get(variant_id=after[1]["id"]).code_key,
+            after[1]["barcode"].casefold(),
+        )
+
+    def test_product_and_variant_codes_are_distinct_and_variant_blank_stays_blank_when_inactive(self):
+        first = self.create_product(sku="DISTINCT-ONE")
+        second = self.create_product(sku="DISTINCT-TWO")
+        varied = self.create_product(
+            sku="DISTINCT-VARIED",
+            variants=json.dumps([
+                {
+                    "name": "Active",
+                    "sku": "DISTINCT-VAR-A",
+                    "barcode": "",
+                    "attributes": {"color": "Red"},
+                    "is_active": True,
+                },
+                {
+                    "name": "Inactive",
+                    "sku": "DISTINCT-VAR-I",
+                    "barcode": "",
+                    "attributes": {"color": "Blue"},
+                    "is_active": False,
+                },
+            ]),
+        )
+        codes = [
+            first["barcode"],
+            second["barcode"],
+            *[row["barcode"] for row in self.detail(varied["id"])["saved_variants"]],
+        ]
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertTrue(all(code for code in codes[:3]))
+        self.assertIsNone(codes[3])
+
+    def test_cross_table_case_insensitive_barcode_conflict_is_rejected(self):
+        product = self.create_product(sku="RESERVE-PARENT", barcode="RESERVE-001")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ProductVariant.objects.create(
+                    product=Product.objects.get(pk=product["id"]),
+                    name="Conflict",
+                    sku="RESERVE-CONFLICT",
+                    barcode="reserve-001",
+                    attributes={"color": "Black"},
+                )
+        self.authenticate(self.admin)
+        response = self.client.post(
+            "/api/products/",
+            self.payload(
+                sku="RESERVE-VARIANT-PARENT",
+                barcode="",
+                variants=json.dumps([
+                    {
+                        "name": "Conflict",
+                        "sku": "RESERVE-VARIANT-CONFLICT",
+                        "barcode": "REserve-001",
+                        "attributes": {"color": "Black"},
+                    }
+                ]),
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+
+    def test_pos_and_exact_barcode_lookups_use_generated_codes(self):
+        simple = self.create_product(sku="LOOKUP-SIMPLE")
+        varied = self.create_product(
+            sku="LOOKUP-VARIED",
+            variants=json.dumps([
+                {
+                    "name": "Black",
+                    "sku": "LOOKUP-VAR-BLK",
+                    "barcode": "",
+                    "attributes": {"color": "Black"},
+                    "sell_price": "1000.00",
+                    "is_active": True,
+                }
+            ]),
+        )
+        variant = self.detail(varied["id"])["saved_variants"][0]
+        BranchStock.objects.create(
+            branch=self.branch,
+            product_id=simple["id"],
+            quantity_on_hand=2,
+            reorder_level=1,
+        )
+        BranchStock.objects.create(
+            branch=self.branch,
+            product_id=varied["id"],
+            variant_id=variant["id"],
+            quantity_on_hand=3,
+            reorder_level=1,
+        )
+        self.authenticate(self.staff)
+        product_lookup = self.client.get(
+            "/api/stock/items/", {"branch": "BC", "q": simple["barcode"]}
+        )
+        self.assertEqual(product_lookup.status_code, status.HTTP_200_OK, product_lookup.data)
+        self.assertEqual(
+            [row["id"] for row in product_lookup.data["products"]], [simple["id"]]
+        )
+
+        variant_lookup = self.client.get(
+            "/api/stock/items/", {"branch": "BC", "q": variant["barcode"]}
+        )
+        self.assertEqual(variant_lookup.status_code, status.HTTP_200_OK, variant_lookup.data)
+        row = variant_lookup.data["products"][0]
+        self.assertEqual(row["id"], varied["id"])
+        self.assertEqual([item["id"] for item in row["variants"]], [variant["id"]])
+
+        product, resolved_variant, field, message = resolve_item(simple["barcode"], "")
+        self.assertEqual(product.pk, simple["id"])
+        self.assertIsNone(resolved_variant)
+        self.assertIsNone(field)
+        self.assertIsNone(message)
+
+        product, resolved_variant, field, message = resolve_item(
+            varied["sku"], variant["barcode"]
+        )
+        self.assertEqual(product.pk, varied["id"])
+        self.assertEqual(resolved_variant.pk, variant["id"])
+        self.assertIsNone(field)
+        self.assertIsNone(message)
+
+    def test_rendered_code128_svg_decodes_to_the_saved_value(self):
+        created = self.create_product(sku="SVG-PARENT", barcode="0009876543210")
+        variants = self.detail(created["id"])["saved_variants"]
+        self.assertEqual(variants, [])
+        for value in ("0009876543210", "1000000000001", "V123-ABC"):
+            with self.subTest(value=value):
+                text, checksum_ok = decode_svg(code128_svg(value))
+                self.assertTrue(checksum_ok)
+                self.assertEqual(text, value)
+
+
+class BarcodeConcurrencyTests(TransactionTestCase):
+    def test_concurrent_creation_reserves_distinct_codes(self):
+        barrier = threading.Barrier(4)
+        results = [None] * 4
+        errors = []
+
+        def worker(index):
+            connection.close()
+            try:
+                barrier.wait(timeout=20)
+                for attempt in range(40):
+                    try:
+                        with transaction.atomic():
+                            product = Product.objects.create(
+                                sku=f"CONCURRENT-{index}", name="Concurrent frame"
+                            )
+                            assign_generated_barcode(product, "product")
+                            results[index] = product.barcode
+                        return
+                    except OperationalError as exc:
+                        # SQLite has one writer at a time; retry a locked write
+                        # so this check remains valid on the local test database.
+                        if "locked" not in str(exc).lower():
+                            raise
+                        connection.close()
+                        time.sleep(0.05)
+                raise AssertionError("SQLite write lock did not clear")
+            except Exception as exc:  # pragma: no cover - surfaced by assertions
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        self.assertTrue(all(results))
+        self.assertEqual(len(set(results)), 4)
+        self.assertEqual(
+            CatalogBarcode.objects.filter(code_key__in=[code.casefold() for code in results]).count(),
+            4,
+        )
 

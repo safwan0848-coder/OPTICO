@@ -12,6 +12,11 @@ from rest_framework import serializers
 from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
+from .barcode_service import (
+    assign_generated_barcode,
+    clean_barcode,
+    reserve_barcode,
+)
 from .branch_access import (
     resolve_customer_origin_branch_for_write,
     resolve_invoice_branch_for_write,
@@ -32,6 +37,7 @@ from .models import (
     RETURN_REASON_CHOICES,
     Branch,
     BranchStock,
+    CatalogBarcode,
     Customer,
     ENTRY_ADJUSTMENT,
     ENTRY_OPENING,
@@ -889,12 +895,13 @@ class ProductSerializer(serializers.ModelSerializer):
             values = {
                 "name": str(row["name"]).strip(),
                 "sku": str(row["sku"]).strip().upper(),
-                "barcode": str(row.get("barcode") or "").strip() or None,
                 "attributes": row.get("attributes", {}),
                 "sell_price": row.get("sell_price") or None,
                 "gst_rate": row.get("gst_rate") or None,
                 "is_active": row.get("is_active", True),
             }
+            if variant_id is None or "barcode" in row:
+                values["barcode"] = clean_barcode(row.get("barcode"))
             if variant_id is not None:
                 if not product.variants.filter(pk=variant_id).exists():
                     raise serializers.ValidationError(
@@ -911,20 +918,30 @@ class ProductSerializer(serializers.ModelSerializer):
             message = variant_reference_error(variant)
             if message:
                 raise serializers.ValidationError({"variants": message})
+        # Remove reservations explicitly so SQLite's deferred foreign-key checks
+        # never see a registry row pointing at a variant deleted in this request.
+        CatalogBarcode.objects.filter(variant__in=removable).delete()
         removable.delete()
 
         # Temporarily free globally and locally unique identifiers so existing IDs
         # can swap SKUs, barcodes, or option combinations without colliding.
-        for variant in product.variants.all():
+        for variant in ProductVariant.objects.filter(product=product).iterator():
             token = uuid.uuid4().hex
+            temporary_barcode = f"__tmp_barcode_{token}"
             ProductVariant.objects.filter(pk=variant.pk).update(
                 sku=f"__tmp_sku_{token}",
-                barcode=f"__tmp_barcode_{token}",
+                barcode=temporary_barcode,
                 combination_key=f"__tmp_combination_{token}",
             )
+            reserve_barcode(variant, temporary_barcode, kind="variant")
         for variant_id, values in planned:
             if variant_id is None:
-                ProductVariant.objects.create(product=product, **values)
+                variant = ProductVariant.objects.create(product=product, **values)
+                sellable = ProductVariant._meta.get_field("is_active").to_python(
+                    variant.is_active
+                )
+                if sellable:
+                    assign_generated_barcode(variant, "variant")
                 continue
             variant = ProductVariant.objects.get(pk=variant_id, product=product)
             for field, value in values.items():
@@ -944,6 +961,8 @@ class ProductSerializer(serializers.ModelSerializer):
         try:
             with transaction.atomic():
                 product.save()
+                if not rows and product.is_active and not clean_barcode(product.barcode):
+                    assign_generated_barcode(product, "product")
                 if gallery is not None:
                     saved_image_names.append(product.image.name)
                     for position, upload in enumerate(gallery[1:], start=1):

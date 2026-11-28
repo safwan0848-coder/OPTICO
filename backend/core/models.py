@@ -260,6 +260,9 @@ class Product(models.Model):
         else:
             self.barcode = None
         super().save(*args, **kwargs)
+        from .barcode_service import reserve_barcode
+
+        reserve_barcode(self, self.barcode, kind="product")
 
 
 class ProductImage(models.Model):
@@ -323,9 +326,55 @@ class ProductVariant(models.Model):
             normalized, ensure_ascii=True, sort_keys=True, separators=(",", ":")
         )
         super().save(*args, **kwargs)
+        from .barcode_service import reserve_barcode
+
+        reserve_barcode(self, self.barcode, kind="variant")
 
     def __str__(self):
         return f"{self.sku} - {self.name}"
+
+
+class BarcodeSequence(models.Model):
+    """Durable allocation row; each insert consumes one unique generated code."""
+
+    class Meta:
+        ordering = ["pk"]
+
+
+class CatalogBarcode(models.Model):
+    """Case-folded reservation shared by products and variants."""
+
+    code_key = models.CharField(max_length=64, unique=True)
+    product = models.OneToOneField(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="barcode_registration",
+        null=True,
+        blank=True,
+    )
+    variant = models.OneToOneField(
+        ProductVariant,
+        on_delete=models.CASCADE,
+        related_name="barcode_registration",
+        null=True,
+        blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["code_key"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(product__isnull=False, variant__isnull=True)
+                    | Q(product__isnull=True, variant__isnull=False)
+                ),
+                name="catalog_barcode_has_exactly_one_owner",
+            )
+        ]
+
+    def __str__(self):
+        return self.code_key
 
 
 class BranchStock(models.Model):

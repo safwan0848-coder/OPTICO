@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import api from "../api";
 import { clearSession, getStoredUser } from "../auth";
 import AppShell from "../components/AppShell";
+import { code128Svg } from "../code128";
 
 const money = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -59,6 +60,21 @@ function ProductGallery({ product }) {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function BarcodePreview({ value, label, compact = false }) {
+  if (!value) return <span className="details-barcode-empty">Not set</span>;
+  const svg = code128Svg(value, compact ? 1 : 2, compact ? 30 : 40, 8);
+  return (
+    <div className={`details-barcode${compact ? " details-barcode-compact" : ""}`}>
+      <div
+        className="details-barcode-frame"
+        aria-label={`${label}: ${value}`}
+        dangerouslySetInnerHTML={{ __html: svg }}
+      />
+      <span className="details-barcode-caption">{value}</span>
     </div>
   );
 }
@@ -142,9 +158,13 @@ export default function ProductDetailsPage() {
                 <h2>{product.brand || "Unbranded"} {product.category || "Product"}</h2>
                 <dl className="details-spec-grid">
                   <div><dt>SKU / item code</dt><dd>{product.sku}</dd></div>
-                  <div><dt>Barcode</dt><dd>{product.barcode || "Not set"}</dd></div>
+                  <div><dt>Barcode</dt><dd className="catalog-mono">{product.barcode || "Not set"}</dd></div>
                   <div><dt>Category</dt><dd>{product.category || "—"}</dd></div>
                   <div><dt>Brand</dt><dd>{product.brand || "—"}</dd></div>
+                  <div className="details-barcode-cell">
+                    <dt>Barcode preview</dt>
+                    <dd><BarcodePreview value={product.barcode} label="Product barcode" /></dd>
+                  </div>
                 </dl>
               </div>
               <aside className="details-price-card">
@@ -169,13 +189,14 @@ export default function ProductDetailsPage() {
               {product.saved_variants?.length ? (
                 <div className="variant-table-scroll">
                   <table className="variant-table details-variant-table">
-                    <thead><tr><th>Variant</th><th>Options</th><th>SKU / item code</th><th>Barcode</th><th>Price</th><th>GST</th><th>Status</th></tr></thead>
+                    <thead><tr><th>Variant</th><th>Options</th><th>SKU / item code</th><th>Barcode</th><th>Barcode preview</th><th>Price</th><th>GST</th><th>Status</th></tr></thead>
                     <tbody>{product.saved_variants.map((variant) => (
                       <tr key={variant.id}>
                         <td><strong>{variant.name}</strong></td>
                         <td>{Object.entries(variant.attributes || {}).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td>
                         <td className="catalog-mono">{variant.sku}</td>
                         <td className="catalog-mono">{variant.barcode || "—"}</td>
+                        <td><BarcodePreview compact value={variant.barcode} label={`${variant.name} barcode`} /></td>
                         <td>{variant.sell_price ? money.format(Number(variant.sell_price)) : money.format(Number(product.sell_price || 0))}</td>
                         <td>{variant.gst_rate ?? product.gst_rate}%</td>
                         <td><span className={`catalog-status ${variant.is_active ? "catalog-status-active" : "catalog-status-inactive"}`}>{variant.is_active ? "Available" : "Inactive"}</span></td>
