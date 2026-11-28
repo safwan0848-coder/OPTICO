@@ -137,4 +137,25 @@ urlpatterns = [
         views.ProductDetailView.as_view(),
         name="product-detail",
     ),
+    path("suppliers/", views.SupplierListView.as_view(), name="supplier-list"),
+    path(
+        "vendor-bills/",
+        views.VendorBillListCreateView.as_view(),
+        name="vendor-bill-list",
+    ),
+    path(
+        "vendor-bills/<int:pk>/",
+        views.VendorBillDetailView.as_view(),
+        name="vendor-bill-detail",
+    ),
+    path(
+        "vendor-bills/<int:pk>/receive/",
+        views.VendorBillReceiveView.as_view(),
+        name="vendor-bill-receive",
+    ),
+    path(
+        "vendor-bills/<int:pk>/payments/",
+        views.VendorBillPaymentView.as_view(),
+        name="vendor-bill-payment",
+    ),
 ]

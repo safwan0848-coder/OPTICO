@@ -67,6 +67,11 @@ from .models import (
     StockTransfer,
     StockTransferEvent,
     StockTransferLine,
+    Supplier,
+    VENDOR_PAYMENT_METHOD_CHOICES,
+    VendorBill,
+    VendorBillLine,
+    VendorBillPayment,
     User,
     normalize_phone_number,
 )
@@ -79,6 +84,11 @@ from .pos_rules import (
     pos_rules,
 )
 from .return_service import line_return_state
+from .vendor_purchase_service import (
+    create_vendor_bill,
+    pay_vendor_bill,
+    receive_vendor_bill,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1894,7 +1904,8 @@ class StockEntrySerializer(serializers.Serializer):
                             stock = BranchStock.objects.select_for_update().get(
                                 pk=stock.pk
                             )
-                        balance = stock.quantity_on_hand + quantity
+                        balance_before = stock.quantity_on_hand
+                        balance = balance_before + quantity
                         stock.quantity_on_hand = balance
                         stock.save(update_fields=["quantity_on_hand", "updated_at"])
                         movement = StockMovement.objects.create(
@@ -1903,6 +1914,7 @@ class StockEntrySerializer(serializers.Serializer):
                             variant=variant,
                             entry_type=validated_data["entry_type"],
                             quantity_added=quantity,
+                            balance_before=balance_before,
                             balance_after=balance,
                             reference=validated_data["reference"],
                             note=validated_data["note"],
@@ -2761,3 +2773,228 @@ class OpticoTokenObtainPairSerializer(TokenObtainPairSerializer):
         data = super().validate(attrs)
         data["user"] = UserSerializer(self.user).data
         return data
+
+
+class SupplierSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Supplier
+        fields = [
+            "id",
+            "code",
+            "name",
+            "gstin",
+            "phone",
+            "email",
+            "address",
+            "is_active",
+        ]
+
+
+class VendorBillLineSerializer(serializers.ModelSerializer):
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    variant_name = serializers.SerializerMethodField()
+    item_label = serializers.ReadOnlyField()
+    line_total = serializers.ReadOnlyField()
+    received = serializers.SerializerMethodField()
+
+    class Meta:
+        model = VendorBillLine
+        fields = [
+            "id",
+            "line_number",
+            "product",
+            "product_name",
+            "variant",
+            "variant_name",
+            "item_label",
+            "quantity",
+            "unit_cost",
+            "line_total",
+            "stock_movement",
+            "received",
+        ]
+
+    def get_variant_name(self, obj):
+        return obj.variant.name if obj.variant_id else ""
+
+    def get_received(self, obj):
+        return bool(obj.stock_movement_id)
+
+
+class VendorBillPaymentSerializer(serializers.ModelSerializer):
+    recorded_by_email = serializers.EmailField(
+        source="recorded_by.email", read_only=True
+    )
+
+    class Meta:
+        model = VendorBillPayment
+        fields = [
+            "id",
+            "amount",
+            "method",
+            "reference",
+            "paid_at",
+            "recorded_by",
+            "recorded_by_email",
+            "retry_uuid",
+        ]
+
+
+class VendorBillSerializer(serializers.ModelSerializer):
+    branch_code = serializers.CharField(source="branch.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    supplier_name = serializers.CharField(source="supplier.name", read_only=True)
+    supplier_code = serializers.CharField(source="supplier.code", read_only=True)
+    paid_amount = serializers.SerializerMethodField()
+    outstanding_amount = serializers.SerializerMethodField()
+    item_count = serializers.SerializerMethodField()
+    received = serializers.SerializerMethodField()
+    created_by_email = serializers.EmailField(
+        source="created_by.email", read_only=True
+    )
+    lines = VendorBillLineSerializer(many=True, read_only=True)
+    payments = VendorBillPaymentSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = VendorBill
+        fields = [
+            "id",
+            "bill_number",
+            "branch",
+            "branch_code",
+            "branch_name",
+            "supplier",
+            "supplier_code",
+            "supplier_name",
+            "supplier_invoice_ref",
+            "bill_date",
+            "total_amount",
+            "paid_amount",
+            "outstanding_amount",
+            "settlement_status",
+            "item_count",
+            "received",
+            "received_at",
+            "note",
+            "lines",
+            "payments",
+            "created_by_email",
+            "created_at",
+        ]
+
+    def get_paid_amount(self, obj):
+        return f"{obj.paid_amount:.2f}"
+
+    def get_outstanding_amount(self, obj):
+        return f"{obj.outstanding_amount:.2f}"
+
+    def get_item_count(self, obj):
+        if "lines" in getattr(obj, "_prefetched_objects_cache", {}):
+            return len(obj.lines.all())
+        return obj.lines.count()
+
+    def get_received(self, obj):
+        return bool(obj.received_at)
+
+
+class VendorBillWriteLineSerializer(serializers.Serializer):
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    quantity = PositiveWholeNumberField(min_value=1)
+    unit_cost = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=Decimal("0.01")
+    )
+
+
+class VendorBillCreateSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    supplier = serializers.PrimaryKeyRelatedField(
+        queryset=Supplier.objects.filter(is_active=True)
+    )
+    supplier_invoice_ref = serializers.CharField(max_length=120)
+    bill_date = serializers.DateField()
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    lines = VendorBillWriteLineSerializer(many=True)
+    retry_uuid = serializers.CharField(max_length=64)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        if not attrs.get("lines"):
+            raise serializers.ValidationError(
+                {"lines": "Provide at least one bill line."}
+            )
+        attrs["branch"] = resolve_stock_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        attrs["supplier_invoice_ref"] = attrs["supplier_invoice_ref"].strip()
+        attrs["note"] = attrs.get("note", "").strip()
+        seen = set()
+        for line in attrs["lines"]:
+            try:
+                line["variant"] = validate_stock_item(
+                    line["product"], line.get("variant")
+                )
+            except serializers.ValidationError as exc:
+                raise serializers.ValidationError({"lines": exc.detail}) from exc
+            key = (line["product"].pk, line["variant"].pk if line["variant"] else None)
+            if key in seen:
+                raise serializers.ValidationError(
+                    {"lines": "Each product or variant may appear only once per bill."}
+                )
+            seen.add(key)
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        bill, replayed = create_vendor_bill(validated_data, request.user)
+        return bill, replayed
+
+
+class VendorBillReceiveSerializer(serializers.Serializer):
+    retry_uuid = serializers.CharField(max_length=64)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        bill, receipt, replayed = receive_vendor_bill(
+            self.context["bill"],
+            validated_data,
+            request.user,
+            {"request": request},
+        )
+        return bill, receipt, replayed
+
+
+class VendorBillPaymentCreateSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=Decimal("0.01")
+    )
+    method = serializers.ChoiceField(choices=VENDOR_PAYMENT_METHOD_CHOICES)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    retry_uuid = serializers.CharField(max_length=64)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        bill, payment, replayed = pay_vendor_bill(
+            self.context["bill"], validated_data, request.user
+        )
+        return bill, payment, replayed

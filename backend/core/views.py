@@ -32,6 +32,8 @@ from .models import (
     PosInvoice,
     StockMovement,
     StockTransfer,
+    Supplier,
+    VendorBill,
     User,
     normalize_phone_number,
 )
@@ -74,6 +76,12 @@ from .serializers import (
     StockEntrySerializer,
     StockMovementSerializer,
     StockSerializer,
+    SupplierSerializer,
+    VendorBillCreateSerializer,
+    VendorBillPaymentCreateSerializer,
+    VendorBillPaymentSerializer,
+    VendorBillReceiveSerializer,
+    VendorBillSerializer,
     UserSerializer,
 )
 from .excel_import_service import build_template
@@ -1206,3 +1214,162 @@ class ProductFacetsView(APIView):
                 },
             }
         )
+
+
+def _vendor_bill_queryset(user, raw_branch=None):
+    """Branch-scoped vendor bill queryset with ledger relations prefetched."""
+
+    scope, branch_id = resolve_branch_filter(user, raw_branch)
+    queryset = VendorBill.objects.select_related(
+        "branch", "supplier", "created_by"
+    ).prefetch_related("lines__product", "lines__variant", "payments__recorded_by")
+    if scope == "single":
+        queryset = queryset.filter(branch_id=branch_id)
+    return queryset
+
+
+def _vendor_bill_for_write(user, bill_id):
+    """Resolve a bill only inside the authenticated user's stock-write scope."""
+
+    bill = VendorBill.objects.select_related("branch", "supplier").filter(
+        pk=bill_id
+    ).first()
+    if bill is None:
+        raise NotFound("Vendor bill not found.")
+    branch = resolve_stock_branch_for_write(user, bill.branch.code)
+    if branch.pk != bill.branch_id:
+        raise PermissionDenied("You may only access your assigned branch.")
+    return bill
+
+
+class SupplierListView(generics.ListAPIView):
+    """Active supplier choices for bill creation (never branch-scoped)."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = SupplierSerializer
+
+    def get_queryset(self):
+        return Supplier.objects.filter(is_active=True).order_by("name", "code")
+
+
+class VendorBillListCreateView(APIView):
+    """List branch-scoped bills or record a new supplier bill."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanPostStockEntry()]
+        return [IsAuthenticated()]
+
+    def get(self, request):
+        queryset = _vendor_bill_queryset(
+            request.user, request.query_params.get("branch")
+        )
+        supplier = parse_positive_id(
+            request.query_params.get("supplier"), "supplier"
+        )
+        if supplier is not None:
+            queryset = queryset.filter(supplier_id=supplier)
+        settlement = request.query_params.get("settlement")
+        if settlement in {"unpaid", "partially_paid", "paid"}:
+            bills = [bill.pk for bill in queryset if bill.settlement_status == settlement]
+            queryset = queryset.filter(pk__in=bills)
+        receipt_status = request.query_params.get("receipt")
+        if receipt_status == "received":
+            queryset = queryset.filter(received_at__isnull=False)
+        elif receipt_status == "pending":
+            queryset = queryset.filter(received_at__isnull=True)
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(bill_number__icontains=search)
+                | Q(supplier_invoice_ref__icontains=search)
+                | Q(supplier__name__icontains=search)
+            )
+        return Response(
+            VendorBillSerializer(queryset, many=True, context={"request": request}).data
+        )
+
+    def post(self, request):
+        serializer = VendorBillCreateSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        bill, replayed = serializer.save()
+        payload = dict(
+            VendorBillSerializer(bill, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class VendorBillDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        bill = _vendor_bill_queryset(
+            request.user, request.query_params.get("branch")
+        ).filter(pk=pk).first()
+        if bill is None:
+            raise NotFound("Vendor bill not found.")
+        return Response(VendorBillSerializer(bill, context={"request": request}).data)
+
+
+class VendorBillReceiveView(APIView):
+    """Receive the full bill once through the shared stock entry path."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request, pk):
+        bill = _vendor_bill_for_write(request.user, pk)
+        serializer = VendorBillReceiveSerializer(
+            data=request.data, context={"request": request, "bill": bill}
+        )
+        serializer.is_valid(raise_exception=True)
+        bill, receipt, replayed = serializer.save()
+        payload = dict(
+            VendorBillSerializer(bill, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        payload["receipt"] = {
+            "id": receipt.pk,
+            "retry_uuid": str(receipt.retry_uuid),
+            "received_at": receipt.received_at,
+            "received_by": receipt.received_by.email,
+        }
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class VendorBillPaymentView(APIView):
+    """Record a full or partial settlement without touching stock."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request, pk):
+        bill = _vendor_bill_for_write(request.user, pk)
+        serializer = VendorBillPaymentCreateSerializer(
+            data=request.data, context={"request": request, "bill": bill}
+        )
+        serializer.is_valid(raise_exception=True)
+        bill, payment, replayed = serializer.save()
+        payload = dict(
+            VendorBillSerializer(bill, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        payload["payment"] = VendorBillPaymentSerializer(payment).data
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+

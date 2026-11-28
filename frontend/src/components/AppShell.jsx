@@ -1,6 +1,7 @@
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { clearSession, getStoredUser } from "../auth";
 import { getCustomerCapabilities } from "../customerHelpers";
+import { canVendorWrite } from "../vendorPurchaseHelpers";
 
 function navClass({ isActive }) {
   return isActive ? "app-nav-link app-nav-link-active" : "app-nav-link";
@@ -12,6 +13,7 @@ export default function AppShell({ children, contentClassName = "" }) {
   const canWrite = user?.role === "super_admin" || user?.is_superuser;
   const canPostStock =
     canWrite || (user?.role === "manager" && Boolean(user?.branch));
+  const canWriteVendor = canVendorWrite(user);
   const { canManageCustomers } = getCustomerCapabilities(user);
   const branchLabel = user?.branch
     ? `${user.branch.code} · ${user.branch.name}`
@@ -74,6 +76,19 @@ export default function AppShell({ children, contentClassName = "" }) {
           {canManageCustomers && (
             <NavLink to="/customers/new" className={navClass}>
               Register customer
+            </NavLink>
+          )}
+
+          <p className="app-nav-heading">Procurement</p>
+          <NavLink to="/suppliers" end className={navClass}>
+            Vendor directory
+          </NavLink>
+          <NavLink to="/vendor-bills" end className={navClass}>
+            Vendor bills
+          </NavLink>
+          {canWriteVendor && (
+            <NavLink to="/vendor-bills/new" className={navClass}>
+              Record vendor bill
             </NavLink>
           )}
 
@@ -148,6 +163,17 @@ export default function AppShell({ children, contentClassName = "" }) {
             <NavLink to="/pos" className={navClass}>
               Billing &amp; POS
             </NavLink>
+            <NavLink to="/suppliers" end className={navClass}>
+              Vendors
+            </NavLink>
+            <NavLink to="/vendor-bills" end className={navClass}>
+              Vendor bills
+            </NavLink>
+            {canWriteVendor && (
+              <NavLink to="/vendor-bills/new" className={navClass}>
+                Record bill
+              </NavLink>
+            )}
             {canWrite && (
               <NavLink to="/settings/branches" className={navClass}>
                 Branches

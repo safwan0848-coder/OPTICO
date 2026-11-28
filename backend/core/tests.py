@@ -47,6 +47,12 @@ from .models import (
     StockMovement,
     StockTransfer,
     StockTransferEvent,
+    Supplier,
+    VENDOR_PAYMENT_CASH,
+    VendorBill,
+    VendorBillLine,
+    VendorBillPayment,
+    VendorBillReceipt,
     StockTransferLine,
     User,
     ROLE_MANAGER,
@@ -5024,3 +5030,462 @@ class StockExcelImportApiTests(APITestCase):
             status.HTTP_200_OK,
         )
         self.assertEqual(self.snapshot(), before)
+
+
+class VendorPurchaseApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="VPA", name="Vendor Branch A")
+        cls.branch_b = Branch.objects.create(code="VPB", name="Vendor Branch B")
+        cls.supplier = Supplier.objects.create(
+            code="VS-1001", name="Synthetic Optical Supplier"
+        )
+        cls.product = Product.objects.create(
+            sku="VP-FRAME", name="Vendor Test Frame"
+        )
+        cls.varied = Product.objects.create(
+            sku="VP-VARIED", name="Vendor Varied Frame"
+        )
+        cls.variant = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Black",
+            sku="VP-VARIED-BLK",
+            attributes={"color": "black"},
+        )
+        cls.stock_a = BranchStock.objects.create(
+            branch=cls.branch_a, product=cls.product, quantity_on_hand=0
+        )
+        cls.stock_b = BranchStock.objects.create(
+            branch=cls.branch_b, product=cls.product, quantity_on_hand=0
+        )
+        cls.staff_a = User.objects.create_user(
+            "vendor.staff.a@optico.local",
+            "StaffA@12345",
+            full_name="Vendor Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_a = User.objects.create_user(
+            "vendor.manager.a@optico.local",
+            "ManagerA@12345",
+            full_name="Vendor Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.manager_b = User.objects.create_user(
+            "vendor.manager.b@optico.local",
+            "ManagerB@12345",
+            full_name="Vendor Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.admin = User.objects.create_superuser(
+            "vendor.admin@optico.local",
+            "Admin@12345",
+            full_name="Vendor Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+
+    def bill_payload(self, **overrides):
+        payload = {
+            "branch": "VPA",
+            "supplier": self.supplier.pk,
+            "supplier_invoice_ref": "VINV-1001",
+            "bill_date": "2026-11-28",
+            "note": "Synthetic vendor bill",
+            "lines": [
+                {
+                    "product": self.product.pk,
+                    "quantity": 10,
+                    "unit_cost": "500.00",
+                }
+            ],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def create_bill(self, payload=None):
+        return self.client.post(
+            "/api/vendor-bills/", payload or self.bill_payload(), format="json"
+        )
+
+    def receive_bill(self, bill_id, payload=None):
+        return self.client.post(
+            f"/api/vendor-bills/{bill_id}/receive/",
+            payload or {"retry_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+
+    def pay_bill(self, bill_id, payload=None):
+        return self.client.post(
+            f"/api/vendor-bills/{bill_id}/payments/",
+            payload
+            or {
+                "amount": "3000.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-1",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+
+    def test_saving_bill_leaves_stock_unchanged(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        response = self.create_bill()
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["total_amount"], "5000.00")
+        self.assertEqual(response.data["paid_amount"], "0.00")
+        self.assertEqual(response.data["outstanding_amount"], "5000.00")
+        self.assertFalse(response.data["received"])
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 0)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_full_receipt_adds_ten_and_retry_does_not_add_again(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill()
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        bill_id = bill.data["id"]
+        retry = {"retry_uuid": str(uuid.uuid4())}
+
+        receipt = self.receive_bill(bill_id, retry)
+        self.assertEqual(receipt.status_code, status.HTTP_201_CREATED, receipt.data)
+        self.assertEqual(receipt.data["replayed"], False)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.entry_type, "stock_received")
+        self.assertEqual(movement.quantity_added, 10)
+        self.assertEqual(movement.balance_before, 0)
+        self.assertEqual(movement.balance_after, 10)
+        self.assertIn("VB-", movement.reference)
+
+        replay = self.receive_bill(bill_id, retry)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        self.assertEqual(VendorBillReceipt.objects.count(), 1)
+
+        another_key = self.receive_bill(
+            bill_id, {"retry_uuid": str(uuid.uuid4())}
+        )
+        self.assertEqual(another_key.status_code, status.HTTP_200_OK, another_key.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        self.assertEqual(VendorBillReceipt.objects.count(), 1)
+
+    def test_partial_payment_outstanding_history_retry_and_overpayment(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill()
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        bill_id = bill.data["id"]
+        retry = str(uuid.uuid4())
+
+        payment = self.pay_bill(
+            bill_id,
+            {
+                "amount": "3000.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-PARTIAL",
+                "retry_uuid": retry,
+            },
+        )
+        self.assertEqual(payment.status_code, status.HTTP_201_CREATED, payment.data)
+        self.assertEqual(payment.data["paid_amount"], "3000.00")
+        self.assertEqual(payment.data["outstanding_amount"], "2000.00")
+        self.assertEqual(payment.data["settlement_status"], "partially_paid")
+
+        refreshed = self.client.get(f"/api/vendor-bills/{bill_id}/")
+        self.assertEqual(refreshed.status_code, status.HTTP_200_OK, refreshed.data)
+        self.assertEqual(refreshed.data["paid_amount"], "3000.00")
+        self.assertEqual(refreshed.data["outstanding_amount"], "2000.00")
+        self.assertEqual(len(refreshed.data["payments"]), 1)
+
+        replay = self.pay_bill(
+            bill_id,
+            {
+                "amount": "3000.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-PARTIAL",
+                "retry_uuid": retry,
+            },
+        )
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+
+        overpayment = self.pay_bill(
+            bill_id,
+            {
+                "amount": "2000.01",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-OVER",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+        )
+        self.assertEqual(
+            overpayment.status_code, status.HTTP_400_BAD_REQUEST, overpayment.data
+        )
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_cross_branch_manager_is_denied(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill()
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        bill_id = bill.data["id"]
+
+        self.authenticate("vendor.manager.b@optico.local", "ManagerB@12345")
+        self.assertEqual(
+            self.client.get(f"/api/vendor-bills/{bill_id}/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.receive_bill(bill_id).status_code, status.HTTP_403_FORBIDDEN
+        )
+        self.assertEqual(self.pay_bill(bill_id).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(
+            self.client.get(
+                "/api/vendor-bills/", {"branch": "VPA"}
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_staff_cannot_create_receive_or_pay(self):
+        self.authenticate("vendor.staff.a@optico.local", "StaffA@12345")
+        self.assertEqual(
+            self.create_bill().status_code, status.HTTP_403_FORBIDDEN
+        )
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill()
+        bill_id = bill.data["id"]
+        self.authenticate("vendor.staff.a@optico.local", "StaffA@12345")
+        self.assertEqual(
+            self.receive_bill(bill_id).status_code, status.HTTP_403_FORBIDDEN
+        )
+        self.assertEqual(self.pay_bill(bill_id).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_variant_product_requires_exact_variant(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        missing_variant = self.create_bill(
+            self.bill_payload(
+                lines=[
+                    {
+                        "product": self.varied.pk,
+                        "quantity": 1,
+                        "unit_cost": "100.00",
+                    }
+                ]
+            )
+        )
+        self.assertEqual(
+            missing_variant.status_code, status.HTTP_400_BAD_REQUEST, missing_variant.data
+        )
+        with_variant = self.create_bill(
+            self.bill_payload(
+                lines=[
+                    {
+                        "product": self.varied.pk,
+                        "variant": self.variant.pk,
+                        "quantity": 1,
+                        "unit_cost": "100.00",
+                    }
+                ]
+            )
+        )
+        self.assertEqual(
+            with_variant.status_code, status.HTTP_201_CREATED, with_variant.data
+        )
+        self.assertEqual(VendorBillLine.objects.count(), 1)
+
+    def test_bill_retry_replays_unchanged_and_conflicts_on_change(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        payload = self.bill_payload()
+        first = self.create_bill(payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        replay = self.create_bill(payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(VendorBill.objects.count(), 1)
+        changed = dict(payload)
+        changed["note"] = "A different bill"
+        conflict = self.create_bill(changed)
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.assertEqual(VendorBill.objects.count(), 1)
+
+    def test_bad_supplier_filter_and_duplicate_invoice_reference_are_rejected(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        first = self.create_bill()
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+
+        bad_filter = self.client.get("/api/vendor-bills/", {"supplier": "abc"})
+        self.assertEqual(
+            bad_filter.status_code, status.HTTP_400_BAD_REQUEST, bad_filter.data
+        )
+
+        duplicate = self.create_bill()
+        self.assertEqual(
+            duplicate.status_code, status.HTTP_400_BAD_REQUEST, duplicate.data
+        )
+        self.assertIn("supplier_invoice_ref", duplicate.data)
+        self.assertEqual(VendorBill.objects.count(), 1)
+
+    def test_multiple_partial_payments_reach_paid_status(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill()
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        bill_id = bill.data["id"]
+
+        first = self.pay_bill(
+            bill_id,
+            {
+                "amount": "3000.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-1",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+        )
+        second = self.pay_bill(
+            bill_id,
+            {
+                "amount": "2000.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-2",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
+        self.assertEqual(second.data["paid_amount"], "5000.00")
+        self.assertEqual(second.data["outstanding_amount"], "0.00")
+        self.assertEqual(second.data["settlement_status"], "paid")
+
+        extra = self.pay_bill(bill_id)
+        self.assertEqual(
+            extra.status_code, status.HTTP_400_BAD_REQUEST, extra.data
+        )
+        self.assertEqual(VendorBillPayment.objects.count(), 2)
+
+    def test_payment_retry_conflict_does_not_create_second_payment(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill()
+        bill_id = bill.data["id"]
+        retry = str(uuid.uuid4())
+        payload = {
+            "amount": "1000.00",
+            "method": VENDOR_PAYMENT_CASH,
+            "reference": "CASH-RETRY",
+            "retry_uuid": retry,
+        }
+        first = self.pay_bill(bill_id, payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        replay = self.pay_bill(bill_id, payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+
+        changed = dict(payload, amount="1500.00")
+        conflict = self.pay_bill(bill_id, changed)
+        self.assertEqual(
+            conflict.status_code, status.HTTP_409_CONFLICT, conflict.data
+        )
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+        self.assertEqual(
+            VendorBillPayment.objects.get().amount, Decimal("1000.00")
+        )
+
+    def test_receipt_retry_uuid_cannot_be_reused_for_another_bill(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        first = self.create_bill()
+        second = self.create_bill(
+            self.bill_payload(supplier_invoice_ref="VINV-1002")
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
+        retry = {"retry_uuid": str(uuid.uuid4())}
+
+        receipt = self.receive_bill(first.data["id"], retry)
+        self.assertEqual(receipt.status_code, status.HTTP_201_CREATED, receipt.data)
+        conflict = self.receive_bill(second.data["id"], retry)
+        self.assertEqual(
+            conflict.status_code, status.HTTP_409_CONFLICT, conflict.data
+        )
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(StockMovement.objects.count(), 1)
+
+    def test_multi_line_receipt_adds_each_exact_quantity_once(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill(
+            self.bill_payload(
+                lines=[
+                    {
+                        "product": self.product.pk,
+                        "quantity": 10,
+                        "unit_cost": "500.00",
+                    },
+                    {
+                        "product": self.varied.pk,
+                        "variant": self.variant.pk,
+                        "quantity": 2,
+                        "unit_cost": "100.00",
+                    },
+                ]
+            )
+        )
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        self.assertEqual(bill.data["total_amount"], "5200.00")
+
+        receipt = self.receive_bill(bill.data["id"])
+        self.assertEqual(receipt.status_code, status.HTTP_201_CREATED, receipt.data)
+        self.assertTrue(receipt.data["received"])
+        self.assertIsNotNone(receipt.data["received_at"])
+
+        self.stock_a.refresh_from_db()
+        self.stock_b.refresh_from_db()
+        varied_stock = BranchStock.objects.get(
+            branch=self.branch_a, product=self.varied, variant=self.variant
+        )
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(self.stock_b.quantity_on_hand, 0)
+        self.assertEqual(varied_stock.quantity_on_hand, 2)
+        self.assertEqual(StockMovement.objects.count(), 2)
+        self.assertTrue(
+            all(line["received"] for line in receipt.data["lines"])
+        )
+
+    def test_manager_branch_override_is_rejected(self):
+        self.authenticate("vendor.manager.a@optico.local", "ManagerA@12345")
+        bill = self.create_bill(self.bill_payload(branch="VPB"))
+        self.assertEqual(
+            bill.status_code, status.HTTP_403_FORBIDDEN, bill.data
+        )
+        self.assertEqual(VendorBill.objects.count(), 0)
+
+    def test_super_admin_requires_explicit_branch_for_writes(self):
+        self.authenticate("vendor.admin@optico.local", "Admin@12345")
+        missing_branch = self.create_bill(self.bill_payload(branch=""))
+        self.assertEqual(
+            missing_branch.status_code,
+            status.HTTP_400_BAD_REQUEST,
+            missing_branch.data,
+        )
+        with_branch = self.create_bill(self.bill_payload(branch="VPA"))
+        self.assertEqual(
+            with_branch.status_code, status.HTTP_201_CREATED, with_branch.data
+        )
+        self.assertEqual(with_branch.data["branch_code"], "VPA")
+

@@ -1,8 +1,10 @@
 """Milestone 1 shared masters, customers and branch stock."""
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+from decimal import Decimal
+
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import Q
+from django.db.models import Q, Sum
 import json
 import uuid
 
@@ -1194,3 +1196,230 @@ class StockImportBatchRow(models.Model):
 
     def __str__(self):
         return f"Row {self.row_number}: {self.item_label} +{self.quantity}"
+
+
+VENDOR_PAYMENT_CASH = "cash"
+VENDOR_PAYMENT_CARD = "card"
+VENDOR_PAYMENT_UPI = "upi"
+VENDOR_PAYMENT_BANK_TRANSFER = "bank_transfer"
+VENDOR_PAYMENT_CHEQUE = "cheque"
+VENDOR_PAYMENT_METHOD_CHOICES = [
+    (VENDOR_PAYMENT_CASH, "Cash"),
+    (VENDOR_PAYMENT_CARD, "Card"),
+    (VENDOR_PAYMENT_UPI, "UPI"),
+    (VENDOR_PAYMENT_BANK_TRANSFER, "Bank Transfer"),
+    (VENDOR_PAYMENT_CHEQUE, "Cheque"),
+]
+
+
+class Supplier(models.Model):
+    """A minimal vendor master for purchase bills.
+
+    The pre-v1 codebase had only free-text ``lab_or_supplier`` values on order
+    records; none could safely anchor a bill, receipt or settlement ledger.
+    """
+
+    code = models.CharField(max_length=32, unique=True)
+    name = models.CharField(max_length=180)
+    gstin = models.CharField(max_length=32, blank=True, default="")
+    phone = models.CharField(max_length=15, blank=True, default="")
+    email = models.EmailField(max_length=180, blank=True, default="")
+    address = models.TextField(blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name", "code"]
+
+    def __str__(self):
+        return f"{self.code} - {self.name}"
+
+
+class VendorBill(models.Model):
+    """A supplier invoice recorded against one branch.
+
+    Saving a bill creates no stock movement. Stock changes only when the full
+    bill is received through ``receive_vendor_bill``.
+    """
+
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="vendor_bills"
+    )
+    supplier = models.ForeignKey(
+        Supplier, on_delete=models.PROTECT, related_name="vendor_bills"
+    )
+    bill_number = models.CharField(max_length=32, unique=True)
+    supplier_invoice_ref = models.CharField(max_length=120)
+    bill_date = models.DateField()
+    total_amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    note = models.TextField(blank=True, default="")
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    created_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="vendor_bills_created"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    received_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-bill_date", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["branch", "supplier", "supplier_invoice_ref"],
+                name="uniq_vendor_bill_branch_supplier_invoice",
+            ),
+            models.CheckConstraint(
+                condition=Q(total_amount__gt=0),
+                name="vendor_bill_total_amount_positive",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["branch", "-bill_date"]),
+            models.Index(fields=["supplier", "-bill_date"]),
+        ]
+
+    @property
+    def paid_amount(self):
+        return self.payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+
+    @property
+    def outstanding_amount(self):
+        return max(Decimal("0.00"), self.total_amount - self.paid_amount)
+
+    @property
+    def settlement_status(self):
+        paid = self.paid_amount
+        if paid <= 0:
+            return "unpaid"
+        if paid >= self.total_amount:
+            return "paid"
+        return "partially_paid"
+
+    def __str__(self):
+        return f"{self.bill_number} ({self.supplier_invoice_ref})"
+
+
+class VendorBillLine(models.Model):
+    """One bill line for a catalog product or an exact active variant."""
+
+    bill = models.ForeignKey(
+        VendorBill, on_delete=models.PROTECT, related_name="lines"
+    )
+    line_number = models.PositiveIntegerField()
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="vendor_bill_lines"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="vendor_bill_lines",
+    )
+    quantity = models.PositiveIntegerField(
+        validators=[MinValueValidator(1)]
+    )
+    unit_cost = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    stock_movement = models.OneToOneField(
+        StockMovement,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="vendor_bill_line",
+    )
+
+    class Meta:
+        ordering = ["line_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bill", "line_number"], name="uniq_vendor_bill_line_number"
+            ),
+            models.CheckConstraint(
+                condition=Q(quantity__gt=0), name="vendor_bill_line_quantity_positive"
+            ),
+            models.CheckConstraint(
+                condition=Q(unit_cost__gt=0), name="vendor_bill_line_unit_cost_positive"
+            ),
+        ]
+
+    @property
+    def line_total(self):
+        return Decimal(self.quantity) * self.unit_cost
+
+    @property
+    def item_label(self):
+        if self.variant_id:
+            return f"{self.product.name} · {self.variant.name} ({self.variant.sku})"
+        return f"{self.product.name} ({self.product.sku})"
+
+    def __str__(self):
+        return f"{self.bill.bill_number} line {self.line_number}: {self.item_label}"
+
+
+class VendorBillPayment(models.Model):
+    """One replay-safe settlement against a vendor bill."""
+
+    bill = models.ForeignKey(
+        VendorBill, on_delete=models.PROTECT, related_name="payments"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="vendor_bill_payments"
+    )
+    amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    method = models.CharField(max_length=24, choices=VENDOR_PAYMENT_METHOD_CHOICES)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    recorded_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="vendor_bill_payments"
+    )
+    paid_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-paid_at", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(amount__gt=0), name="vendor_bill_payment_amount_positive"
+            )
+        ]
+        indexes = [
+            models.Index(fields=["branch", "-paid_at"]),
+            models.Index(fields=["bill", "-paid_at"]),
+        ]
+
+    def __str__(self):
+        return f"Payment {self.amount} for {self.bill.bill_number}"
+
+
+class VendorBillReceipt(models.Model):
+    """Idempotency boundary for the full-bill goods receipt action."""
+
+    bill = models.OneToOneField(
+        VendorBill, on_delete=models.PROTECT, related_name="receipt"
+    )
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    received_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="vendor_bill_receipts"
+    )
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-received_at"]
+
+    def __str__(self):
+        return f"Receipt for {self.bill.bill_number}"

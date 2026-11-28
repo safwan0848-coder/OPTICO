@@ -1,0 +1,25 @@
+/*
+ * Vendor Purchases screens reuse the approved Stitch POS surface tokens.
+ * Only the shell/container primitives need plain CSS because the Stitch
+ * utilities are generated under the `.pos-page` scope by tailwind.config.js.
+ */
+.app-content.app-content-vendor {
+  padding: 0;
+}
+
+.pos-page.vendor-page {
+  min-height: calc(100vh - 64px);
+}
+
+.pos-page.vendor-page .vendor-container {
+  width: 100%;
+  max-width: 1680px;
+  margin: 0 auto;
+  padding: 1.25rem;
+}
+
+@media (min-width: 1024px) {
+  .pos-page.vendor-page .vendor-container {
+    padding: 1.5rem 2rem;
+  }
+}

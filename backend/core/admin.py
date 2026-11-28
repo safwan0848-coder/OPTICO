@@ -13,6 +13,11 @@ from .models import (
     StockTransfer,
     StockTransferEvent,
     StockTransferLine,
+    Supplier,
+    VendorBill,
+    VendorBillLine,
+    VendorBillPayment,
+    VendorBillReceipt,
     User,
 )
 
@@ -205,3 +210,78 @@ class StockTransferEventAdmin(admin.ModelAdmin):
     list_filter = ("action", "to_status")
     search_fields = ("transfer__reference", "actor__email", "reference")
     readonly_fields = ("created_at", "retry_uuid", "request_fingerprint", "details")
+
+
+@admin.register(Supplier)
+class SupplierAdmin(admin.ModelAdmin):
+    list_display = ("code", "name", "gstin", "is_active")
+    list_filter = ("is_active",)
+    search_fields = ("code", "name", "gstin", "phone", "email")
+
+
+class ReadOnlyVendorInlineMixin:
+    """Bill lines and payments are ledger facts created only through the API."""
+
+    extra = 0
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+class VendorBillLineInline(ReadOnlyVendorInlineMixin, admin.TabularInline):
+    model = VendorBillLine
+    fields = (
+        "line_number",
+        "product",
+        "variant",
+        "quantity",
+        "unit_cost",
+        "line_total",
+        "stock_movement",
+    )
+    readonly_fields = fields
+
+
+class VendorBillPaymentInline(ReadOnlyVendorInlineMixin, admin.TabularInline):
+    model = VendorBillPayment
+    fields = ("amount", "method", "reference", "paid_at", "recorded_by")
+    readonly_fields = fields
+
+
+@admin.register(VendorBill)
+class VendorBillAdmin(admin.ModelAdmin):
+    inlines = (VendorBillLineInline, VendorBillPaymentInline)
+    list_display = (
+        "bill_number",
+        "supplier_invoice_ref",
+        "branch",
+        "supplier",
+        "bill_date",
+        "total_amount",
+        "received_at",
+    )
+    list_filter = ("branch", "supplier", "bill_date")
+    search_fields = ("bill_number", "supplier_invoice_ref", "supplier__name")
+    readonly_fields = (
+        "bill_number",
+        "total_amount",
+        "retry_uuid",
+        "request_fingerprint",
+        "created_at",
+        "updated_at",
+        "received_at",
+    )
+
+
+@admin.register(VendorBillReceipt)
+class VendorBillReceiptAdmin(admin.ModelAdmin):
+    list_display = ("bill", "received_by", "received_at")
+    search_fields = ("bill__bill_number", "received_by__email")
+    readonly_fields = ("bill", "received_by", "received_at", "retry_uuid", "request_fingerprint")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

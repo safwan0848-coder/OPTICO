@@ -25,6 +25,10 @@ import StockTransferFormPage from "./pages/StockTransferForm";
 import StockTransferDetailsPage from "./pages/StockTransferDetails";
 import BranchesPage from "./pages/Branches";
 import BranchFormPage from "./pages/BranchForm";
+import SuppliersPage from "./pages/Suppliers";
+import VendorBillsPage from "./pages/VendorBills";
+import VendorBillFormPage from "./pages/VendorBillForm";
+import VendorBillDetailsPage from "./pages/VendorBillDetails";
 
 function AuthenticatedRoute({ children, status }) {
   if (status === "checking") {
@@ -202,6 +206,22 @@ function AppRoutes() {
         <Route
           path="/customers/:customerId/prescriptions/:prescriptionId/correct"
           element={protect(<PrescriptionFormPage />)}
+        />
+        <Route
+          path="/suppliers"
+          element={protect(<SuppliersPage />)}
+        />
+        <Route
+          path="/vendor-bills"
+          element={protect(<VendorBillsPage />)}
+        />
+        <Route
+          path="/vendor-bills/new"
+          element={protect(<VendorBillFormPage />)}
+        />
+        <Route
+          path="/vendor-bills/:id"
+          element={protect(<VendorBillDetailsPage />)}
         />
         <Route path="*" element={<Navigate to="/stock" replace />} />
       </Routes>
