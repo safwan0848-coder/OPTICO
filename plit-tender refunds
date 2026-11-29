@@ -1,0 +1,17 @@
+ backend/core/dashboard_service.py                  |  159 [32m++[m[31m-[m
+ .../core/migrations/0019_refunds_cancellations.py  |  112 [32m++[m
+ backend/core/models.py                             |  176 [32m+++[m
+ backend/core/permissions.py                        |   16 [32m+[m
+ backend/core/pos_sales.py                          |   34 [32m+[m[31m-[m
+ backend/core/refund_service.py                     |  699 [32m++++++++++++[m
+ backend/core/return_service.py                     |   40 [32m+[m[31m-[m
+ backend/core/serializers.py                        |  229 [32m++++[m
+ backend/core/tests.py                              | 1115 [32m+++++++++++++++++++[m[31m-[m
+ backend/core/urls.py                               |   10 [32m+[m
+ backend/core/views.py                              |  134 [32m+++[m
+ docs/customer-returns.md                           |   41 [32m+[m[31m-[m
+ docs/refunds-cancellations.md                      |  306 [32m++++++[m
+ docs/reports-dashboard.md                          |  151 [32m++[m[31m-[m
+ frontend/src/pages/Dashboard.jsx                   |    3 [32m+[m[31m-[m
+ frontend/src/pages/PosCheckout.jsx                 | 1053 [32m+++++++++++++++++[m[31m-[m
+ 16 files changed, 4181 insertions(+), 97 deletions(-)

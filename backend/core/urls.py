@@ -169,4 +169,14 @@ urlpatterns = [
         views.VendorBillPaymentView.as_view(),
         name="vendor-bill-payment",
     ),
+    path(
+        "vendor-bills/<int:pk>/supplier-returns/",
+        views.SupplierReturnListCreateView.as_view(),
+        name="supplier-return-list",
+    ),
+    path(
+        "vendor-bills/<int:pk>/supplier-returns/<int:return_pk>/credit/",
+        views.SupplierReturnCreditView.as_view(),
+        name="supplier-return-credit",
+    ),
 ]

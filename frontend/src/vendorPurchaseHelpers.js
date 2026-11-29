@@ -10,6 +10,13 @@ export const PAYMENT_METHODS = [
   { value: "cheque", label: "Cheque" },
 ];
 
+export const SUPPLIER_RETURN_REASONS = [
+  { value: "defective", label: "Defective" },
+  { value: "wrong_item", label: "Wrong item supplied" },
+  { value: "damaged", label: "Damaged in transit" },
+  { value: "other", label: "Other" },
+];
+
 export function isVendorHeadOffice(user) {
   return Boolean(user?.is_superuser || user?.role === "super_admin");
 }
@@ -155,7 +162,39 @@ export function failRequest(err, fallback, navigate, setter) {
 }
 
 export function paymentMethodLabel(method) {
+  if (method === "supplier_credit") return "Supplier credit";
   return PAYMENT_METHODS.find((item) => item.value === method)?.label || method || "—";
+}
+
+export function supplierReturnReasonLabel(reason) {
+  return SUPPLIER_RETURN_REASONS.find((item) => item.value === reason)?.label || reason || "—";
+}
+
+export function supplierReturnCreditLabel(status) {
+  return status === "confirmed" ? "Credit confirmed" : "Credit pending";
+}
+
+export function classifySupplierReturnError(message, conflict = false) {
+  const text = String(message || "").toLowerCase();
+  if (conflict) return { title: "Retry ID conflict", icon: "policy", tone: "guard" };
+  if (text.includes("reserved stock")) {
+    return { title: "Reserved stock floor", icon: "inventory", tone: "guard" };
+  }
+  if (
+    text.includes("remaining to return") ||
+    text.includes("remain to return") ||
+    text.includes("returnable")
+  ) {
+    return { title: "Quantity limit exceeded", icon: "warning", tone: "error" };
+  }
+  if (
+    text.includes("permission") ||
+    text.includes("forbidden") ||
+    text.includes("not allowed")
+  ) {
+    return { title: "Permission denied", icon: "lock", tone: "guard" };
+  }
+  return { title: "Supplier return rejected", icon: "error", tone: "error" };
 }
 
 export function receiptStatus(bill) {

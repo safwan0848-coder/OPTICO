@@ -25,6 +25,7 @@ ENTRY_TRANSFER_OUT = "transfer_out"
 ENTRY_TRANSFER_IN = "transfer_in"
 ENTRY_ADJUSTMENT = "stock_adjustment"
 ENTRY_CUSTOMER_RETURN = "customer_return"
+ENTRY_SUPPLIER_RETURN = "supplier_return"
 ENTRY_TYPE_CHOICES = [
     (ENTRY_OPENING, "Opening Stock"),
     (ENTRY_RECEIVED, "Stock Received"),
@@ -33,6 +34,7 @@ ENTRY_TYPE_CHOICES = [
     (ENTRY_TRANSFER_IN, "Stock Transfer In"),
     (ENTRY_ADJUSTMENT, "Stock Adjustment"),
     (ENTRY_CUSTOMER_RETURN, "Customer Return"),
+    (ENTRY_SUPPLIER_RETURN, "Supplier Return"),
 ]
 _ADJUSTMENT_REASON_DAMAGE = "damage"
 _ADJUSTMENT_REASON_COUNT_MISMATCH = "count_mismatch"
@@ -96,6 +98,7 @@ _MANUAL_ENTRY_EXCLUSIONS = {
     ENTRY_TRANSFER_IN,
     ENTRY_ADJUSTMENT,
     ENTRY_CUSTOMER_RETURN,
+    ENTRY_SUPPLIER_RETURN,
 }
 STOCK_ENTRY_TYPE_CHOICES = [
     choice for choice in ENTRY_TYPE_CHOICES if choice[0] not in _MANUAL_ENTRY_EXCLUSIONS
@@ -1428,12 +1431,14 @@ VENDOR_PAYMENT_CARD = "card"
 VENDOR_PAYMENT_UPI = "upi"
 VENDOR_PAYMENT_BANK_TRANSFER = "bank_transfer"
 VENDOR_PAYMENT_CHEQUE = "cheque"
+VENDOR_PAYMENT_SUPPLIER_CREDIT = "supplier_credit"
 VENDOR_PAYMENT_METHOD_CHOICES = [
     (VENDOR_PAYMENT_CASH, "Cash"),
     (VENDOR_PAYMENT_CARD, "Card"),
     (VENDOR_PAYMENT_UPI, "UPI"),
     (VENDOR_PAYMENT_BANK_TRANSFER, "Bank Transfer"),
     (VENDOR_PAYMENT_CHEQUE, "Cheque"),
+    (VENDOR_PAYMENT_SUPPLIER_CREDIT, "Supplier Credit"),
 ]
 
 
@@ -1648,3 +1653,167 @@ class VendorBillReceipt(models.Model):
 
     def __str__(self):
         return f"Receipt for {self.bill.bill_number}"
+
+
+SUPPLIER_RETURN_REASON_DEFECTIVE = "defective"
+SUPPLIER_RETURN_REASON_WRONG_ITEM = "wrong_item"
+SUPPLIER_RETURN_REASON_DAMAGED = "damaged"
+SUPPLIER_RETURN_REASON_OTHER = "other"
+SUPPLIER_RETURN_REASON_CHOICES = [
+    (SUPPLIER_RETURN_REASON_DEFECTIVE, "Defective"),
+    (SUPPLIER_RETURN_REASON_WRONG_ITEM, "Wrong item supplied"),
+    (SUPPLIER_RETURN_REASON_DAMAGED, "Damaged in transit"),
+    (SUPPLIER_RETURN_REASON_OTHER, "Other"),
+]
+
+
+class SupplierReturnBatch(models.Model):
+    """One replay-safe stock return against a received vendor bill.
+
+    Stock reversal and supplier credit confirmation are deliberately separate:
+    this record holds the stock event, while ``SupplierReturnCredit`` records
+    when the financial credit was applied to the bill.
+    """
+
+    bill = models.ForeignKey(
+        VendorBill, on_delete=models.PROTECT, related_name="supplier_returns"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="supplier_returns"
+    )
+    return_number = models.CharField(max_length=32, unique=True)
+    reason = models.CharField(max_length=32, choices=SUPPLIER_RETURN_REASON_CHOICES)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="supplier_returns"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "-created_at"]),
+            models.Index(fields=["bill", "-created_at"]),
+        ]
+
+    @property
+    def credit_amount(self):
+        return sum(
+            (
+                Decimal(line.quantity) * line.bill_line.unit_cost
+                for line in self.lines.select_related("bill_line")
+            ),
+            Decimal("0.00"),
+        )
+
+    def __str__(self):
+        return f"Supplier return {self.return_number} for {self.bill.bill_number}"
+
+
+class SupplierReturnLine(models.Model):
+    """One returned unit quantity linked to an exact received bill line."""
+
+    batch = models.ForeignKey(
+        SupplierReturnBatch, on_delete=models.PROTECT, related_name="lines"
+    )
+    bill_line = models.ForeignKey(
+        VendorBillLine, on_delete=models.PROTECT, related_name="supplier_return_lines"
+    )
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="supplier_return_lines"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="supplier_return_lines",
+    )
+    quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    stock_movement = models.OneToOneField(
+        StockMovement,
+        on_delete=models.PROTECT,
+        related_name="supplier_return_line",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["batch_id", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["batch", "bill_line"], name="uniq_supplier_return_batch_line"
+            ),
+            models.CheckConstraint(
+                condition=Q(quantity__gt=0), name="supplier_return_line_quantity_positive"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.batch.return_number} · {self.bill_line.item_label} × {self.quantity}"
+
+
+class SupplierReturnCredit(models.Model):
+    """One replay-safe credit confirmation for a stock supplier return."""
+
+    return_batch = models.OneToOneField(
+        SupplierReturnBatch, on_delete=models.PROTECT, related_name="credit"
+    )
+    bill = models.ForeignKey(
+        VendorBill, on_delete=models.PROTECT, related_name="supplier_return_credits"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="supplier_return_credits"
+    )
+    credit_amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    applied_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
+    unapplied_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
+    payment = models.ForeignKey(
+        VendorBillPayment,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="supplier_return_credits",
+    )
+    reference = models.CharField(max_length=120, blank=True, default="")
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="supplier_return_credits"
+    )
+    confirmed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-confirmed_at", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(credit_amount__gt=0), name="supplier_credit_amount_positive"
+            ),
+            models.CheckConstraint(
+                condition=Q(applied_amount__gte=0), name="supplier_credit_applied_non_negative"
+            ),
+            models.CheckConstraint(
+                condition=Q(unapplied_amount__gte=0),
+                name="supplier_credit_unapplied_non_negative",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["branch", "-confirmed_at"]),
+            models.Index(fields=["bill", "-confirmed_at"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"Credit {self.credit_amount} for {self.return_batch.return_number} "
+            f"(applied {self.applied_amount}, unapplied {self.unapplied_amount})"
+        )

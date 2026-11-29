@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
+from django.db.models import Sum
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 from rest_framework.exceptions import APIException, PermissionDenied
@@ -40,6 +41,7 @@ from .models import (
     REFUND_REASON_INVOICE_CANCELLATION,
     RETURN_CONDITION_CHOICES,
     RETURN_REASON_CHOICES,
+    SUPPLIER_RETURN_REASON_CHOICES,
     Branch,
     BranchStock,
     CatalogBarcode,
@@ -82,6 +84,9 @@ from .models import (
     StockTransferEvent,
     StockTransferLine,
     Supplier,
+    SupplierReturnBatch,
+    SupplierReturnCredit,
+    SupplierReturnLine,
     VENDOR_PAYMENT_METHOD_CHOICES,
     VendorBill,
     VendorBillLine,
@@ -104,6 +109,10 @@ from .refund_service import (
     serialize_refund_batch,
 )
 from .return_service import line_return_state
+from .supplier_return_service import (
+    confirm_supplier_return_credit,
+    create_supplier_return,
+)
 from .vendor_purchase_service import (
     create_vendor_bill,
     pay_vendor_bill,
@@ -3044,6 +3053,8 @@ class VendorBillLineSerializer(serializers.ModelSerializer):
     item_label = serializers.ReadOnlyField()
     line_total = serializers.ReadOnlyField()
     received = serializers.SerializerMethodField()
+    returned_quantity = serializers.SerializerMethodField()
+    returnable_quantity = serializers.SerializerMethodField()
 
     class Meta:
         model = VendorBillLine
@@ -3060,6 +3071,8 @@ class VendorBillLineSerializer(serializers.ModelSerializer):
             "line_total",
             "stock_movement",
             "received",
+            "returned_quantity",
+            "returnable_quantity",
         ]
 
     def get_variant_name(self, obj):
@@ -3067,6 +3080,15 @@ class VendorBillLineSerializer(serializers.ModelSerializer):
 
     def get_received(self, obj):
         return bool(obj.stock_movement_id)
+
+    def get_returned_quantity(self, obj):
+        return obj.supplier_return_lines.aggregate(total=Sum("quantity"))["total"] or 0
+
+    def get_returnable_quantity(self, obj):
+        if not obj.stock_movement_id:
+            return 0
+        returned = self.get_returned_quantity(obj)
+        return max(0, obj.quantity - returned)
 
 
 class VendorBillPaymentSerializer(serializers.ModelSerializer):
@@ -3088,6 +3110,116 @@ class VendorBillPaymentSerializer(serializers.ModelSerializer):
         ]
 
 
+class SupplierReturnLineSerializer(serializers.ModelSerializer):
+    line_number = serializers.IntegerField(source="bill_line.line_number", read_only=True)
+    item_label = serializers.CharField(source="bill_line.item_label", read_only=True)
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    variant_name = serializers.SerializerMethodField()
+    unit_cost = serializers.SerializerMethodField()
+    credit_amount = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SupplierReturnLine
+        fields = [
+            "id",
+            "bill_line",
+            "line_number",
+            "item_label",
+            "product",
+            "product_name",
+            "variant",
+            "variant_name",
+            "quantity",
+            "unit_cost",
+            "credit_amount",
+            "stock_movement",
+        ]
+
+    def get_variant_name(self, obj):
+        return obj.variant.name if obj.variant_id else ""
+
+    def get_unit_cost(self, obj):
+        return f"{obj.bill_line.unit_cost:.2f}"
+
+    def get_credit_amount(self, obj):
+        return f"{(Decimal(obj.quantity) * obj.bill_line.unit_cost):.2f}"
+
+
+class SupplierReturnCreditSerializer(serializers.ModelSerializer):
+    actor_email = serializers.EmailField(source="actor.email", read_only=True)
+    credit_amount = serializers.SerializerMethodField()
+    applied_amount = serializers.SerializerMethodField()
+    unapplied_amount = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SupplierReturnCredit
+        fields = [
+            "id",
+            "return_batch",
+            "bill",
+            "branch",
+            "credit_amount",
+            "applied_amount",
+            "unapplied_amount",
+            "payment",
+            "reference",
+            "retry_uuid",
+            "confirmed_at",
+            "actor",
+            "actor_email",
+        ]
+
+    def get_credit_amount(self, obj):
+        return f"{obj.credit_amount:.2f}"
+
+    def get_applied_amount(self, obj):
+        return f"{obj.applied_amount:.2f}"
+
+    def get_unapplied_amount(self, obj):
+        return f"{obj.unapplied_amount:.2f}"
+
+
+class SupplierReturnSerializer(serializers.ModelSerializer):
+    actor_email = serializers.EmailField(source="actor.email", read_only=True)
+    credit_amount = serializers.SerializerMethodField()
+    credit_status = serializers.SerializerMethodField()
+    pending_credit_amount = serializers.SerializerMethodField()
+    lines = SupplierReturnLineSerializer(many=True, read_only=True)
+    credit = SupplierReturnCreditSerializer(read_only=True)
+
+    class Meta:
+        model = SupplierReturnBatch
+        fields = [
+            "id",
+            "bill",
+            "branch",
+            "return_number",
+            "reason",
+            "reference",
+            "note",
+            "actor",
+            "actor_email",
+            "created_at",
+            "retry_uuid",
+            "credit_amount",
+            "credit_status",
+            "pending_credit_amount",
+            "lines",
+            "credit",
+        ]
+
+    def get_credit_amount(self, obj):
+        return f"{obj.credit_amount:.2f}"
+
+    def get_credit_status(self, obj):
+        return "confirmed" if hasattr(obj, "credit") else "pending"
+
+    def get_pending_credit_amount(self, obj):
+        if hasattr(obj, "credit"):
+            return "0.00"
+        return f"{obj.credit_amount:.2f}"
+
+
 class VendorBillSerializer(serializers.ModelSerializer):
     branch_code = serializers.CharField(source="branch.code", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
@@ -3102,6 +3234,8 @@ class VendorBillSerializer(serializers.ModelSerializer):
     )
     lines = VendorBillLineSerializer(many=True, read_only=True)
     payments = VendorBillPaymentSerializer(many=True, read_only=True)
+    supplier_returns = SupplierReturnSerializer(many=True, read_only=True)
+    supplier_return_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = VendorBill
@@ -3126,6 +3260,8 @@ class VendorBillSerializer(serializers.ModelSerializer):
             "note",
             "lines",
             "payments",
+            "supplier_returns",
+            "supplier_return_summary",
             "created_by_email",
             "created_at",
         ]
@@ -3143,6 +3279,29 @@ class VendorBillSerializer(serializers.ModelSerializer):
 
     def get_received(self, obj):
         return bool(obj.received_at)
+
+    def get_supplier_return_summary(self, obj):
+        batches = list(obj.supplier_returns.all())
+        pending = Decimal("0.00")
+        confirmed = Decimal("0.00")
+        applied = Decimal("0.00")
+        unapplied = Decimal("0.00")
+        for batch in batches:
+            credit = getattr(batch, "credit", None)
+            amount = Decimal(batch.credit_amount)
+            if credit is None:
+                pending += amount
+            else:
+                confirmed += Decimal(credit.credit_amount)
+                applied += Decimal(credit.applied_amount)
+                unapplied += Decimal(credit.unapplied_amount)
+        return {
+            "return_count": len(batches),
+            "pending_credit_amount": f"{pending:.2f}",
+            "confirmed_credit_amount": f"{confirmed:.2f}",
+            "applied_credit_amount": f"{applied:.2f}",
+            "unapplied_credit_amount": f"{unapplied:.2f}",
+        }
 
 
 class VendorBillWriteLineSerializer(serializers.Serializer):
@@ -3246,3 +3405,79 @@ class VendorBillPaymentCreateSerializer(serializers.Serializer):
             self.context["bill"], validated_data, request.user
         )
         return bill, payment, replayed
+
+
+class SupplierReturnWriteLineSerializer(serializers.Serializer):
+    bill_line = serializers.PrimaryKeyRelatedField(
+        queryset=VendorBillLine.objects.all()
+    )
+    quantity = PositiveWholeNumberField(min_value=1)
+
+
+class SupplierReturnCreateSerializer(serializers.Serializer):
+    reason = serializers.ChoiceField(choices=SUPPLIER_RETURN_REASON_CHOICES)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    lines = SupplierReturnWriteLineSerializer(many=True)
+    retry_uuid = serializers.CharField(max_length=64)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        bill = self.context.get("bill")
+        if bill is None:
+            raise serializers.ValidationError("Vendor bill context is required.")
+        if not attrs.get("lines"):
+            raise serializers.ValidationError(
+                {"lines": "Select at least one bill line to return."}
+            )
+        seen = set()
+        for item in attrs["lines"]:
+            line = item["bill_line"]
+            if line.bill_id != bill.pk:
+                raise serializers.ValidationError(
+                    {"lines": "Every return line must belong to this vendor bill."}
+                )
+            if line.pk in seen:
+                raise serializers.ValidationError(
+                    {"lines": "Each bill line may appear only once per return."}
+                )
+            seen.add(line.pk)
+        attrs["reference"] = attrs.get("reference", "").strip()
+        attrs["note"] = attrs.get("note", "").strip()
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        bill, return_batch, replayed = create_supplier_return(
+            self.context["bill"], validated_data, request.user
+        )
+        return bill, return_batch, replayed
+
+
+class SupplierReturnCreditCreateSerializer(serializers.Serializer):
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    retry_uuid = serializers.CharField(max_length=64)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        bill, return_batch, credit, replayed = confirm_supplier_return_credit(
+            self.context["bill"],
+            self.context["return_batch"],
+            validated_data,
+            request.user,
+        )
+        return bill, return_batch, credit, replayed

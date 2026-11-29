@@ -38,6 +38,7 @@ from .models import (
     StockMovement,
     StockTransfer,
     Supplier,
+    SupplierReturnBatch,
     VendorBill,
     User,
     normalize_phone_number,
@@ -85,6 +86,10 @@ from .serializers import (
     StockEntrySerializer,
     StockMovementSerializer,
     StockSerializer,
+    SupplierReturnCreateSerializer,
+    SupplierReturnCreditCreateSerializer,
+    SupplierReturnCreditSerializer,
+    SupplierReturnSerializer,
     SupplierSerializer,
     VendorBillCreateSerializer,
     VendorBillPaymentCreateSerializer,
@@ -1367,7 +1372,14 @@ def _vendor_bill_queryset(user, raw_branch=None):
     scope, branch_id = resolve_branch_filter(user, raw_branch)
     queryset = VendorBill.objects.select_related(
         "branch", "supplier", "created_by"
-    ).prefetch_related("lines__product", "lines__variant", "payments__recorded_by")
+    ).prefetch_related(
+        "lines__product",
+        "lines__variant",
+        "payments__recorded_by",
+        "supplier_returns__actor",
+        "supplier_returns__lines__bill_line",
+        "supplier_returns__credit",
+    )
     if scope == "single":
         queryset = queryset.filter(branch_id=branch_id)
     return queryset
@@ -1511,6 +1523,86 @@ class VendorBillPaymentView(APIView):
         )
         payload["replayed"] = replayed
         payload["payment"] = VendorBillPaymentSerializer(payment).data
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class SupplierReturnListCreateView(APIView):
+    """List supplier-return history or post a new stock return batch."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanPostStockEntry()]
+        return [IsAuthenticated()]
+
+    def get(self, request, pk):
+        bill = _vendor_bill_queryset(
+            request.user, request.query_params.get("branch")
+        ).filter(pk=pk).first()
+        if bill is None:
+            raise NotFound("Vendor bill not found.")
+        returns = (
+            bill.supplier_returns.select_related("actor")
+            .prefetch_related("lines__bill_line", "credit")
+            .order_by("-created_at", "-id")
+        )
+        return Response(
+            SupplierReturnSerializer(returns, many=True, context={"request": request}).data
+        )
+
+    def post(self, request, pk):
+        bill = _vendor_bill_for_write(request.user, pk)
+        serializer = SupplierReturnCreateSerializer(
+            data=request.data, context={"request": request, "bill": bill}
+        )
+        serializer.is_valid(raise_exception=True)
+        bill, return_batch, replayed = serializer.save()
+        payload = dict(
+            VendorBillSerializer(bill, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        payload["supplier_return"] = SupplierReturnSerializer(
+            return_batch, context={"request": request}
+        ).data
+        return Response(
+            payload,
+            status=(
+                status.HTTP_200_OK if replayed else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class SupplierReturnCreditView(APIView):
+    """Confirm a recorded return's credit against the current bill payable."""
+
+    permission_classes = [IsAuthenticated, CanPostStockEntry]
+
+    def post(self, request, pk, return_pk):
+        bill = _vendor_bill_for_write(request.user, pk)
+        return_batch = SupplierReturnBatch.objects.filter(
+            pk=return_pk, bill=bill
+        ).first()
+        if return_batch is None:
+            raise NotFound("Supplier return not found.")
+        serializer = SupplierReturnCreditCreateSerializer(
+            data=request.data,
+            context={
+                "request": request,
+                "bill": bill,
+                "return_batch": return_batch,
+            },
+        )
+        serializer.is_valid(raise_exception=True)
+        bill, return_batch, credit, replayed = serializer.save()
+        payload = dict(
+            VendorBillSerializer(bill, context={"request": request}).data
+        )
+        payload["replayed"] = replayed
+        payload["credit"] = SupplierReturnCreditSerializer(credit).data
         return Response(
             payload,
             status=(

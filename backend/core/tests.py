@@ -56,6 +56,7 @@ from .models import (
     StockTransferEvent,
     Supplier,
     VENDOR_PAYMENT_CASH,
+    VENDOR_PAYMENT_SUPPLIER_CREDIT,
     VendorBill,
     VendorBillLine,
     VendorBillPayment,
@@ -65,6 +66,12 @@ from .models import (
     ROLE_MANAGER,
     ROLE_STAFF,
     ROLE_SUPER_ADMIN,
+    ENTRY_SUPPLIER_RETURN,
+    SUPPLIER_RETURN_REASON_DEFECTIVE,
+    SUPPLIER_RETURN_REASON_WRONG_ITEM,
+    SupplierReturnBatch,
+    SupplierReturnCredit,
+    SupplierReturnLine,
     REFUND_METHOD_SPLIT,
     REFUND_REASON_CUSTOMER_REQUEST,
     REFUND_REASON_INVOICE_CANCELLATION,
@@ -5512,6 +5519,521 @@ class VendorPurchaseApiTests(APITestCase):
         self.assertEqual(with_branch.data["branch_code"], "VPA")
 
 
+class SupplierReturnApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="SRA", name="Supplier Return Branch A")
+        cls.branch_b = Branch.objects.create(code="SRB", name="Supplier Return Branch B")
+        cls.supplier = Supplier.objects.create(
+            code="SRS-1001", name="Synthetic Supplier Return Vendor"
+        )
+        cls.product = Product.objects.create(
+            sku="SR-FRAME", name="Supplier Return Frame"
+        )
+        cls.varied = Product.objects.create(
+            sku="SR-VARIED", name="Supplier Return Varied Frame"
+        )
+        cls.variant = ProductVariant.objects.create(
+            product=cls.varied,
+            name="Black",
+            sku="SR-VARIED-BLK",
+            attributes={"color": "black"},
+        )
+        cls.stock_a = BranchStock.objects.create(
+            branch=cls.branch_a, product=cls.product, quantity_on_hand=0
+        )
+        cls.stock_b = BranchStock.objects.create(
+            branch=cls.branch_b, product=cls.product, quantity_on_hand=0
+        )
+        cls.staff_a = User.objects.create_user(
+            "supplier-return.staff.a@optico.local",
+            "StaffA@12345",
+            full_name="Supplier Return Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_a = User.objects.create_user(
+            "supplier-return.manager.a@optico.local",
+            "ManagerA@12345",
+            full_name="Supplier Return Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.manager_b = User.objects.create_user(
+            "supplier-return.manager.b@optico.local",
+            "ManagerB@12345",
+            full_name="Supplier Return Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.admin = User.objects.create_superuser(
+            "supplier-return.admin@optico.local",
+            "Admin@12345",
+            full_name="Supplier Return Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def authenticate(self, email, password):
+        response = self.client.post(
+            "/api/auth/login/",
+            {"email": email, "password": password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.data['access']}")
+
+    def bill_payload(self, **overrides):
+        payload = {
+            "branch": "SRA",
+            "supplier": self.supplier.pk,
+            "supplier_invoice_ref": f"SINV-{uuid.uuid4().hex[:10]}",
+            "bill_date": "2026-11-29",
+            "note": "Synthetic supplier-return bill",
+            "lines": [
+                {
+                    "product": self.product.pk,
+                    "quantity": 10,
+                    "unit_cost": "100.00",
+                }
+            ],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def create_bill(self, payload=None):
+        return self.client.post(
+            "/api/vendor-bills/", payload or self.bill_payload(), format="json"
+        )
+
+    def receive_bill(self, bill_id, payload=None):
+        return self.client.post(
+            f"/api/vendor-bills/{bill_id}/receive/",
+            payload or {"retry_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+
+    def create_received_bill(self, lines=None):
+        payload = self.bill_payload()
+        if lines is not None:
+            payload["lines"] = lines
+        bill = self.create_bill(payload)
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        receipt = self.receive_bill(bill.data["id"])
+        self.assertEqual(receipt.status_code, status.HTTP_201_CREATED, receipt.data)
+        return bill.data["id"]
+
+    def bill_lines(self, bill_id):
+        response = self.client.get(f"/api/vendor-bills/{bill_id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        return response.data["lines"]
+
+    def bill_detail(self, bill_id):
+        response = self.client.get(f"/api/vendor-bills/{bill_id}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        return response.data
+
+    def return_payload(self, bill_id, quantity=3, line_index=0, **overrides):
+        line = self.bill_lines(bill_id)[line_index]
+        payload = {
+            "reason": SUPPLIER_RETURN_REASON_DEFECTIVE,
+            "reference": f"RTV-{uuid.uuid4().hex[:8]}",
+            "note": "Synthetic supplier return",
+            "lines": [{"bill_line": line["id"], "quantity": quantity}],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_return(self, bill_id, payload):
+        return self.client.post(
+            f"/api/vendor-bills/{bill_id}/supplier-returns/", payload, format="json"
+        )
+
+    def post_credit(self, bill_id, return_id, payload=None):
+        payload = payload or {
+            "reference": f"SR-CREDIT-{uuid.uuid4().hex[:8]}",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        return self.client.post(
+            f"/api/vendor-bills/{bill_id}/supplier-returns/{return_id}/credit/",
+            payload,
+            format="json",
+        )
+
+    def test_partial_and_repeated_returns_post_one_movement_per_line(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        line_id = self.bill_lines(bill_id)[0]["id"]
+
+        first = self.post_return(
+            bill_id, self.return_payload(bill_id, 3, reference="RTV-PARTIAL")
+        )
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertFalse(first.data["replayed"])
+        batch = first.data["supplier_return"]
+        self.assertEqual(batch["bill"], bill_id)
+        self.assertEqual(batch["reason"], SUPPLIER_RETURN_REASON_DEFECTIVE)
+        self.assertEqual(batch["reference"], "RTV-PARTIAL")
+        self.assertEqual(batch["actor_email"], self.manager_a.email)
+        self.assertIsNotNone(batch["created_at"])
+        self.assertEqual(batch["credit_amount"], "300.00")
+        self.assertEqual(batch["credit_status"], "pending")
+        self.assertEqual(batch["pending_credit_amount"], "300.00")
+        self.assertEqual(len(batch["lines"]), 1)
+        self.assertEqual(batch["lines"][0]["bill_line"], line_id)
+        self.assertEqual(batch["lines"][0]["product"], self.product.pk)
+        self.assertIsNone(batch["lines"][0]["variant"])
+        self.assertEqual(batch["lines"][0]["credit_amount"], "300.00")
+
+        detail = self.bill_detail(bill_id)
+        self.assertEqual(detail["lines"][0]["returned_quantity"], 3)
+        self.assertEqual(detail["lines"][0]["returnable_quantity"], 7)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 7)
+
+        movements = StockMovement.objects.filter(entry_type=ENTRY_SUPPLIER_RETURN)
+        self.assertEqual(movements.count(), 1)
+        movement = movements.get()
+        self.assertEqual(movement.branch_id, self.branch_a.pk)
+        self.assertEqual(movement.product_id, self.product.pk)
+        self.assertIsNone(movement.variant_id)
+        self.assertEqual(movement.quantity_added, 0)
+        self.assertEqual(movement.quantity_removed, 3)
+        self.assertEqual(movement.balance_before, 10)
+        self.assertEqual(movement.balance_after, 7)
+        self.assertEqual(movement.adjustment_reason, SUPPLIER_RETURN_REASON_DEFECTIVE)
+        self.assertEqual(movement.actor_id, self.manager_a.pk)
+        self.assertEqual(SupplierReturnLine.objects.get().stock_movement_id, movement.pk)
+
+        second = self.post_return(
+            bill_id,
+            self.return_payload(
+                bill_id,
+                2,
+                reason=SUPPLIER_RETURN_REASON_WRONG_ITEM,
+                reference="RTV-SECOND",
+            ),
+        )
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 5)
+        self.assertEqual(SupplierReturnBatch.objects.filter(bill_id=bill_id).count(), 2)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type=ENTRY_SUPPLIER_RETURN).count(), 2
+        )
+
+        final = self.bill_detail(bill_id)
+        self.assertEqual(final["lines"][0]["returned_quantity"], 5)
+        self.assertEqual(final["lines"][0]["returnable_quantity"], 5)
+        self.assertEqual(final["total_amount"], "1000.00")
+        self.assertEqual(final["outstanding_amount"], "1000.00")
+        self.assertEqual(len(final["payments"]), 0)
+        self.assertEqual(len(final["supplier_returns"]), 2)
+        self.assertEqual(final["supplier_return_summary"]["return_count"], 2)
+        self.assertEqual(
+            final["supplier_return_summary"]["pending_credit_amount"], "500.00"
+        )
+        self.assertEqual(VendorBillReceipt.objects.filter(bill_id=bill_id).count(), 1)
+
+    def test_return_retry_replays_unchanged_and_conflicts_on_change(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        payload = self.return_payload(bill_id, 3, reference="RTV-RETRY")
+
+        first = self.post_return(bill_id, payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        replay = self.post_return(bill_id, payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(replay.data["supplier_return"]["id"], first.data["supplier_return"]["id"])
+
+        conflict = self.post_return(
+            bill_id, dict(payload, reference="RTV-DIFFERENT")
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 7)
+        self.assertEqual(SupplierReturnBatch.objects.count(), 1)
+        self.assertEqual(SupplierReturnLine.objects.count(), 1)
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type=ENTRY_SUPPLIER_RETURN).count(), 1
+        )
+
+    def test_return_cannot_exceed_received_minus_already_returned(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        first = self.post_return(bill_id, self.return_payload(bill_id, 6))
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+
+        too_many = self.post_return(bill_id, self.return_payload(bill_id, 5))
+        self.assertEqual(
+            too_many.status_code, status.HTTP_400_BAD_REQUEST, too_many.data
+        )
+        self.assertIn("remaining to return", str(too_many.data))
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 4)
+        self.assertEqual(SupplierReturnBatch.objects.count(), 1)
+
+        exact = self.post_return(bill_id, self.return_payload(bill_id, 4))
+        self.assertEqual(exact.status_code, status.HTTP_201_CREATED, exact.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 0)
+        self.assertEqual(
+            self.bill_detail(bill_id)["lines"][0]["returnable_quantity"], 0
+        )
+
+    def test_return_cannot_reduce_reserved_stock(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        self.stock_a.quantity_reserved = 8
+        self.stock_a.save(update_fields=["quantity_reserved"])
+
+        blocked = self.post_return(bill_id, self.return_payload(bill_id, 3))
+        self.assertEqual(
+            blocked.status_code, status.HTTP_400_BAD_REQUEST, blocked.data
+        )
+        self.assertIn("reserved stock cannot be reduced", str(blocked.data))
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 10)
+        self.assertEqual(SupplierReturnBatch.objects.count(), 0)
+
+        allowed = self.post_return(bill_id, self.return_payload(bill_id, 2))
+        self.assertEqual(allowed.status_code, status.HTTP_201_CREATED, allowed.data)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 8)
+        self.assertEqual(self.stock_a.quantity_reserved, 8)
+
+    def test_return_links_exact_product_variant(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill(
+            lines=[
+                {
+                    "product": self.varied.pk,
+                    "variant": self.variant.pk,
+                    "quantity": 2,
+                    "unit_cost": "50.00",
+                }
+            ]
+        )
+        response = self.post_return(bill_id, self.return_payload(bill_id, 1))
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        return_line = response.data["supplier_return"]["lines"][0]
+        self.assertEqual(return_line["product"], self.varied.pk)
+        self.assertEqual(return_line["variant"], self.variant.pk)
+        self.assertEqual(return_line["credit_amount"], "50.00")
+        variant_stock = BranchStock.objects.get(
+            branch=self.branch_a, product=self.varied, variant=self.variant
+        )
+        self.assertEqual(variant_stock.quantity_on_hand, 1)
+        movement = StockMovement.objects.get(entry_type=ENTRY_SUPPLIER_RETURN)
+        self.assertEqual(movement.product_id, self.varied.pk)
+        self.assertEqual(movement.variant_id, self.variant.pk)
+
+    def test_staff_and_cross_branch_manager_are_denied(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        line_id = self.bill_lines(bill_id)[0]["id"]
+        return_id = self.post_return(
+            bill_id, self.return_payload(bill_id, 1)
+        ).data["supplier_return"]["id"]
+        denied_payload = {
+            "reason": SUPPLIER_RETURN_REASON_DEFECTIVE,
+            "reference": "RTV-DENIED",
+            "lines": [{"bill_line": line_id, "quantity": 1}],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+
+        self.authenticate("supplier-return.staff.a@optico.local", "StaffA@12345")
+        self.assertEqual(
+            self.client.get(
+                f"/api/vendor-bills/{bill_id}/supplier-returns/"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.post_return(bill_id, self.return_payload(bill_id, 1)).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.post_credit(bill_id, return_id).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self.authenticate(
+            "supplier-return.manager.b@optico.local", "ManagerB@12345"
+        )
+        self.assertEqual(
+            self.client.get(
+                f"/api/vendor-bills/{bill_id}/supplier-returns/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.post_return(bill_id, denied_payload).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.post_credit(bill_id, return_id).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_unreceived_bill_cannot_be_returned(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill = self.create_bill()
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        response = self.post_return(
+            bill.data["id"], self.return_payload(bill.data["id"], 1)
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_400_BAD_REQUEST, response.data
+        )
+        self.assertIn("received vendor bills", str(response.data))
+        self.assertEqual(SupplierReturnBatch.objects.count(), 0)
+
+    def test_unpaid_bill_credit_applies_up_to_outstanding_and_replays(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        returned = self.post_return(bill_id, self.return_payload(bill_id, 3))
+        self.assertEqual(returned.status_code, status.HTTP_201_CREATED, returned.data)
+        return_id = returned.data["supplier_return"]["id"]
+        payload = {
+            "reference": "SR-CREDIT-UNPAID",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+
+        first = self.post_credit(bill_id, return_id, payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertEqual(first.data["credit"]["credit_amount"], "300.00")
+        self.assertEqual(first.data["credit"]["applied_amount"], "300.00")
+        self.assertEqual(first.data["credit"]["unapplied_amount"], "0.00")
+        self.assertEqual(first.data["paid_amount"], "300.00")
+        self.assertEqual(first.data["outstanding_amount"], "700.00")
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+        payment = VendorBillPayment.objects.get()
+        self.assertEqual(payment.method, VENDOR_PAYMENT_SUPPLIER_CREDIT)
+        self.assertEqual(payment.amount, Decimal("300.00"))
+        self.assertEqual(payment.reference, "SR-CREDIT-UNPAID")
+
+        summary = self.bill_detail(bill_id)
+        self.assertEqual(summary["supplier_return_summary"]["pending_credit_amount"], "0.00")
+        self.assertEqual(
+            summary["supplier_return_summary"]["confirmed_credit_amount"], "300.00"
+        )
+        self.assertEqual(
+            summary["supplier_return_summary"]["applied_credit_amount"], "300.00"
+        )
+        self.assertEqual(summary["supplier_returns"][0]["credit_status"], "confirmed")
+        self.assertEqual(summary["supplier_returns"][0]["pending_credit_amount"], "0.00")
+
+        replay = self.post_credit(bill_id, return_id, payload)
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+
+        conflict = self.post_credit(
+            bill_id, return_id, dict(payload, reference="SR-CREDIT-CHANGED")
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+        self.assertEqual(SupplierReturnCredit.objects.count(), 1)
+
+    def test_fully_paid_bill_credit_is_recorded_as_unapplied(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        payment = self.client.post(
+            f"/api/vendor-bills/{bill_id}/payments/",
+            {
+                "amount": "1000.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-FULL",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(payment.status_code, status.HTTP_201_CREATED, payment.data)
+        returned = self.post_return(bill_id, self.return_payload(bill_id, 4))
+        self.assertEqual(returned.status_code, status.HTTP_201_CREATED, returned.data)
+
+        credit = self.post_credit(
+            bill_id,
+            returned.data["supplier_return"]["id"],
+            {"reference": "SR-CREDIT-PAID", "retry_uuid": str(uuid.uuid4())},
+        )
+        self.assertEqual(credit.status_code, status.HTTP_201_CREATED, credit.data)
+        self.assertEqual(credit.data["credit"]["credit_amount"], "400.00")
+        self.assertEqual(credit.data["credit"]["applied_amount"], "0.00")
+        self.assertEqual(credit.data["credit"]["unapplied_amount"], "400.00")
+        self.assertEqual(credit.data["paid_amount"], "1000.00")
+        self.assertEqual(credit.data["outstanding_amount"], "0.00")
+        self.assertEqual(
+            VendorBillPayment.objects.filter(
+                method=VENDOR_PAYMENT_SUPPLIER_CREDIT
+            ).count(),
+            0,
+        )
+        summary = self.bill_detail(bill_id)
+        self.assertEqual(
+            summary["supplier_return_summary"]["unapplied_credit_amount"], "400.00"
+        )
+
+    def test_excess_credit_applies_only_current_outstanding(self):
+        self.authenticate(
+            "supplier-return.manager.a@optico.local", "ManagerA@12345"
+        )
+        bill_id = self.create_received_bill()
+        partial = self.client.post(
+            f"/api/vendor-bills/{bill_id}/payments/",
+            {
+                "amount": "950.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-PARTIAL",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(partial.status_code, status.HTTP_201_CREATED, partial.data)
+        returned = self.post_return(bill_id, self.return_payload(bill_id, 10))
+        self.assertEqual(returned.status_code, status.HTTP_201_CREATED, returned.data)
+
+        credit = self.post_credit(
+            bill_id,
+            returned.data["supplier_return"]["id"],
+            {"reference": "SR-CREDIT-EXCESS", "retry_uuid": str(uuid.uuid4())},
+        )
+        self.assertEqual(credit.status_code, status.HTTP_201_CREATED, credit.data)
+        self.assertEqual(credit.data["credit"]["credit_amount"], "1000.00")
+        self.assertEqual(credit.data["credit"]["applied_amount"], "50.00")
+        self.assertEqual(credit.data["credit"]["unapplied_amount"], "950.00")
+        self.assertEqual(credit.data["paid_amount"], "1000.00")
+        self.assertEqual(credit.data["outstanding_amount"], "0.00")
+        supplier_payment = VendorBillPayment.objects.get(
+            method=VENDOR_PAYMENT_SUPPLIER_CREDIT
+        )
+        self.assertEqual(supplier_payment.amount, Decimal("50.00"))
+        self.assertEqual(VendorBillPayment.objects.count(), 2)
+        self.stock_a.refresh_from_db()
+        self.assertEqual(self.stock_a.quantity_on_hand, 0)
+
+
 class BarcodeGenerationApiTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
@@ -7310,4 +7832,267 @@ class ReversalConcurrencyTests(TransactionTestCase):
         self.assertEqual(CustomerReturn.objects.filter(invoice=self.invoice).count(), 1)
         stock = BranchStock.objects.get(branch=self.branch, product=self.product)
         self.assertEqual(stock.quantity_on_hand, 6)
+
+
+class SupplierReturnConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.branch = Branch.objects.create(
+            code="SRC", name="Supplier Return Concurrency"
+        )
+        self.manager = User.objects.create_user(
+            "supplier-return.concurrent@optico.local",
+            "Concurrency@12345",
+            full_name="Supplier Return Concurrency Manager",
+            role=ROLE_MANAGER,
+            branch=self.branch,
+        )
+        self.supplier = Supplier.objects.create(
+            code="SRC-SUP-1", name="Supplier Return Concurrency Vendor"
+        )
+        self.product = Product.objects.create(
+            sku="SRC-SKU-1", name="Supplier Return Concurrency Item"
+        )
+        self.stock = BranchStock.objects.create(
+            branch=self.branch, product=self.product, quantity_on_hand=0
+        )
+        client = APIClient()
+        client.force_authenticate(user=self.manager)
+        bill = client.post(
+            "/api/vendor-bills/",
+            {
+                "branch": "SRC",
+                "supplier": self.supplier.pk,
+                "supplier_invoice_ref": "SRC-INV-1",
+                "bill_date": "2026-11-29",
+                "lines": [
+                    {
+                        "product": self.product.pk,
+                        "quantity": 5,
+                        "unit_cost": "100.00",
+                    }
+                ],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(bill.status_code, status.HTTP_201_CREATED, bill.data)
+        self.bill_id = bill.data["id"]
+        receipt = client.post(
+            f"/api/vendor-bills/{self.bill_id}/receive/",
+            {"retry_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+        self.assertEqual(receipt.status_code, status.HTTP_201_CREATED, receipt.data)
+        detail = client.get(f"/api/vendor-bills/{self.bill_id}/")
+        self.line_id = detail.data["lines"][0]["id"]
+
+    def _run_concurrent(self, path, payloads):
+        barrier = threading.Barrier(len(payloads))
+        results = [None] * len(payloads)
+        errors = []
+
+        def worker(index):
+            connection.close()
+            try:
+                barrier.wait(timeout=20)
+                for attempt in range(30):
+                    try:
+                        client = APIClient()
+                        client.force_authenticate(user=self.manager)
+                        response = client.post(
+                            path, payloads[index], format="json"
+                        )
+                        results[index] = response.status_code
+                        return
+                    except OperationalError as exc:
+                        if "locked" not in str(exc).lower():
+                            raise
+                        connection.close()
+                        time.sleep(0.05)
+                raise AssertionError("SQLite write lock did not clear")
+            except Exception as exc:  # pragma: no cover - surfaced by assertions
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=worker, args=(index,))
+            for index in range(len(payloads))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        return results
+
+    def test_concurrent_returns_cannot_overdraw_stock_or_received_quantity(self):
+        path = f"/api/vendor-bills/{self.bill_id}/supplier-returns/"
+        payloads = [
+            {
+                "reason": SUPPLIER_RETURN_REASON_DEFECTIVE,
+                "reference": f"RTV-CONCURRENT-{index}",
+                "lines": [{"bill_line": self.line_id, "quantity": 3}],
+                "retry_uuid": str(uuid.uuid4()),
+            }
+            for index in range(2)
+        ]
+        results = self._run_concurrent(path, payloads)
+        self.assertEqual(
+            sum(code in {status.HTTP_200_OK, status.HTTP_201_CREATED} for code in results),
+            1,
+            results,
+        )
+        self.assertEqual(
+            sum(code == status.HTTP_400_BAD_REQUEST for code in results), 1, results
+        )
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.quantity_on_hand, 2)
+        self.assertEqual(SupplierReturnBatch.objects.count(), 1)
+        self.assertEqual(SupplierReturnLine.objects.count(), 1)
+        self.assertEqual(
+            SupplierReturnLine.objects.aggregate(total=Sum("quantity"))["total"], 3
+        )
+        self.assertEqual(
+            StockMovement.objects.filter(entry_type=ENTRY_SUPPLIER_RETURN).count(), 1
+        )
+
+    def test_concurrent_credit_and_payment_cannot_create_negative_payable(self):
+        client = APIClient()
+        client.force_authenticate(user=self.manager)
+        returned = client.post(
+            f"/api/vendor-bills/{self.bill_id}/supplier-returns/",
+            {
+                "reason": SUPPLIER_RETURN_REASON_DEFECTIVE,
+                "reference": "RTV-BEFORE-CREDIT",
+                "lines": [{"bill_line": self.line_id, "quantity": 3}],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(returned.status_code, status.HTTP_201_CREATED, returned.data)
+        return_id = returned.data["supplier_return"]["id"]
+        initial_payment = client.post(
+            f"/api/vendor-bills/{self.bill_id}/payments/",
+            {
+                "amount": "100.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-BEFORE-CREDIT",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(
+            initial_payment.status_code, status.HTTP_201_CREATED, initial_payment.data
+        )
+
+        results = []
+        paths = [
+            f"/api/vendor-bills/{self.bill_id}/payments/",
+            f"/api/vendor-bills/{self.bill_id}/supplier-returns/{return_id}/credit/",
+        ]
+        payloads = [
+            {
+                "amount": "300.00",
+                "method": VENDOR_PAYMENT_CASH,
+                "reference": "CASH-CONCURRENT",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            {
+                "reference": "CREDIT-CONCURRENT",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+        ]
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker(index):
+            connection.close()
+            try:
+                barrier.wait(timeout=20)
+                for attempt in range(30):
+                    try:
+                        concurrent_client = APIClient()
+                        concurrent_client.force_authenticate(user=self.manager)
+                        response = concurrent_client.post(
+                            paths[index], payloads[index], format="json"
+                        )
+                        results.append((index, response.status_code))
+                        return
+                    except OperationalError as exc:
+                        if "locked" not in str(exc).lower():
+                            raise
+                        connection.close()
+                        time.sleep(0.05)
+                raise AssertionError("SQLite write lock did not clear")
+            except Exception as exc:  # pragma: no cover - surfaced by assertions
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertTrue(
+            all(
+                code
+                in {
+                    status.HTTP_200_OK,
+                    status.HTTP_201_CREATED,
+                    status.HTTP_400_BAD_REQUEST,
+                }
+                for _, code in results
+            ),
+            results,
+        )
+
+        bill = VendorBill.objects.get(pk=self.bill_id)
+        paid = VendorBillPayment.objects.filter(bill=bill).aggregate(
+            total=Sum("amount")
+        )["total"] or Decimal("0.00")
+        self.assertLessEqual(paid, bill.total_amount)
+        self.assertGreaterEqual(bill.outstanding_amount, Decimal("0.00"))
+        self.assertEqual(SupplierReturnCredit.objects.filter(return_batch_id=return_id).count(), 1)
+
+    def test_concurrent_credit_conflicts_post_one_credit_and_payment(self):
+        client = APIClient()
+        client.force_authenticate(user=self.manager)
+        returned = client.post(
+            f"/api/vendor-bills/{self.bill_id}/supplier-returns/",
+            {
+                "reason": SUPPLIER_RETURN_REASON_DEFECTIVE,
+                "reference": "RTV-CREDIT-CONFLICT",
+                "lines": [{"bill_line": self.line_id, "quantity": 3}],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(returned.status_code, status.HTTP_201_CREATED, returned.data)
+        return_id = returned.data["supplier_return"]["id"]
+        path = f"/api/vendor-bills/{self.bill_id}/supplier-returns/{return_id}/credit/"
+        payloads = [
+            {
+                "reference": f"CREDIT-CONCURRENT-{index}",
+                "retry_uuid": str(uuid.uuid4()),
+            }
+            for index in range(2)
+        ]
+        results = self._run_concurrent(path, payloads)
+        self.assertEqual(
+            sum(code in {status.HTTP_200_OK, status.HTTP_201_CREATED} for code in results),
+            1,
+            results,
+        )
+        self.assertEqual(
+            sum(code == status.HTTP_409_CONFLICT for code in results), 1, results
+        )
+        self.assertEqual(SupplierReturnCredit.objects.count(), 1)
+        self.assertEqual(VendorBillPayment.objects.count(), 1)
+        self.assertEqual(
+            VendorBillPayment.objects.get().amount, Decimal("300.00")
+        )
 

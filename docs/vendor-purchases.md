@@ -11,7 +11,6 @@ posts a stock movement. Stock changes only when the full bill is received.
 Out of scope for v1:
 
 - partial receipt of a bill line or a bill;
-- supplier returns and debit notes;
 - tax calculation, GST split, HSN validation, and input-tax credit;
 - purchase order approval workflows and dispatch logistics;
 - mobile-specific approved variants (no mobile Stitch artifacts were supplied).
@@ -119,7 +118,10 @@ Payment body:
 }
 ```
 
-Methods: `cash`, `card`, `upi`, `bank_transfer`, `cheque`.
+Methods: `cash`, `card`, `upi`, `bank_transfer`, `cheque`, `supplier_credit`.
+`supplier_credit` payments are created only by confirming a stock supplier
+return; they are not a manual tender option. See `docs/supplier-returns.md` for
+the separate supplier-return and credit-confirmation API.
 
 First successful POST returns `201`. A replayed retry returns `200` with
 `"replayed": true`. Reusing a retry UUID with changed details returns `409`.
