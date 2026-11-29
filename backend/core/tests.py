@@ -1,5 +1,5 @@
 """Milestone 1 acceptance checks for JWT login and branch-wise stock visibility."""
-from datetime import date, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta
 from decimal import Decimal
 from io import BytesIO
 import json
@@ -8,7 +8,9 @@ import threading
 import time
 import uuid
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, OperationalError, connection, transaction
@@ -5829,4 +5831,370 @@ class BarcodeConcurrencyTests(TransactionTestCase):
             CatalogBarcode.objects.filter(code_key__in=[code.casefold() for code in results]).count(),
             4,
         )
+
+
+class DashboardSummaryApiTests(APITestCase):
+    @classmethod
+    def _local_datetime(cls, day, hour):
+        return datetime.combine(
+            day, datetime_time(hour=hour), tzinfo=ZoneInfo(settings.TIME_ZONE)
+        )
+
+    @classmethod
+    def create_invoice(
+        cls, *, branch, customer, actor, invoice_number, total, paid, created_at, payments
+    ):
+        invoice = PosInvoice.objects.create(
+            invoice_number=invoice_number,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"dashboard-{invoice_number}",
+            branch=branch,
+            customer=customer,
+            sales_executive=actor,
+            operator=actor,
+            status=(
+                PosInvoice.STATUS_PAID if paid == total
+                else PosInvoice.STATUS_PARTIALLY_PAID
+            ),
+            taxable_subtotal=total,
+            gst_amount=Decimal("0.00"),
+            round_off=Decimal("0.00"),
+            total=total,
+            paid=paid,
+            rules_snapshot={},
+        )
+        PosInvoice.objects.filter(pk=invoice.pk).update(created_at=created_at)
+        PosInvoiceLine.objects.create(
+            invoice=invoice,
+            product=cls.product,
+            line_number=1,
+            product_name=cls.product.name,
+            sku=cls.product.sku,
+            quantity=1,
+            unit_price=total,
+            gst_rate=Decimal("0.00"),
+            taxable_value=total,
+            gst_amount=Decimal("0.00"),
+            line_total=total,
+            price_source="product",
+        )
+        for amount, method, collected_at in payments:
+            batch = PosPaymentBatch.objects.create(
+                invoice=invoice,
+                retry_uuid=uuid.uuid4(),
+                request_fingerprint=f"dashboard-batch-{invoice.pk}-{uuid.uuid4()}",
+                kind=PosPaymentBatch.KIND_SALE,
+            )
+            payment = PosPayment.objects.create(
+                batch=batch,
+                invoice=invoice,
+                branch=branch,
+                method=method,
+                amount=Decimal(amount),
+                collected_by=actor,
+            )
+            PosPayment.objects.filter(pk=payment.pk).update(collected_at=collected_at)
+        invoice.refresh_from_db()
+        return invoice
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.today = timezone.localdate()
+        cls.day1 = cls.today - timedelta(days=1)
+        cls.old_day = cls.today - timedelta(days=60)
+        cls.branch_a = Branch.objects.create(code="DASH-A", name="Dashboard A")
+        cls.branch_b = Branch.objects.create(code="DASH-B", name="Dashboard B")
+        cls.staff_a = User.objects.create_user(
+            "dashboard.staff@optico.local",
+            "Dashboard@12345",
+            full_name="Dashboard Staff",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_a = User.objects.create_user(
+            "dashboard.manager@optico.local",
+            "Dashboard@12345",
+            full_name="Dashboard Manager",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.unassigned = User.objects.create_user(
+            "dashboard.unassigned@optico.local",
+            "Dashboard@12345",
+            full_name="Unassigned Staff",
+            role=ROLE_STAFF,
+        )
+        cls.admin = User.objects.create_superuser(
+            "dashboard.admin@optico.local",
+            "Dashboard@12345",
+            full_name="Dashboard Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.customer_a = Customer.objects.create(
+            name="Dashboard Customer A",
+            phone="9000000201",
+            originating_branch=cls.branch_a,
+            created_by=cls.staff_a,
+            updated_by=cls.staff_a,
+        )
+        cls.customer_b = Customer.objects.create(
+            name="Dashboard Customer B",
+            phone="9000000202",
+            originating_branch=cls.branch_b,
+            created_by=cls.staff_a,
+            updated_by=cls.staff_a,
+        )
+        cls.product = Product.objects.create(
+            sku="DASH-SKU-01",
+            barcode="DASH-BAR-01",
+            name="Dashboard Stock Item",
+            sell_price=Decimal("100.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        product_b = Product.objects.create(
+            sku="DASH-SKU-02",
+            barcode="DASH-BAR-02",
+            name="Other Branch Stock Item",
+            sell_price=Decimal("100.00"),
+            gst_rate=Decimal("0.00"),
+        )
+
+        cls.invoice_a = cls.create_invoice(
+            branch=cls.branch_a,
+            customer=cls.customer_a,
+            actor=cls.staff_a,
+            invoice_number="DASH-A-1",
+            total=Decimal("5000.00"),
+            paid=Decimal("5000.00"),
+            created_at=cls._local_datetime(cls.day1, 9),
+            payments=[
+                ("1000.00", PosPayment.METHOD_CASH, cls._local_datetime(cls.day1, 10)),
+                ("2000.00", PosPayment.METHOD_CARD, cls._local_datetime(cls.day1, 11)),
+                ("2000.00", PosPayment.METHOD_GPAY, cls._local_datetime(cls.today, 10)),
+            ],
+        )
+        cls.create_invoice(
+            branch=cls.branch_b,
+            customer=cls.customer_b,
+            actor=cls.staff_a,
+            invoice_number="DASH-B-1",
+            total=Decimal("9000.00"),
+            paid=Decimal("9000.00"),
+            created_at=cls._local_datetime(cls.day1, 12),
+            payments=[
+                ("9000.00", PosPayment.METHOD_CASH, cls._local_datetime(cls.day1, 13)),
+            ],
+        )
+        cls.create_invoice(
+            branch=cls.branch_a,
+            customer=cls.customer_a,
+            actor=cls.staff_a,
+            invoice_number="DASH-A-OLD",
+            total=Decimal("700.00"),
+            paid=Decimal("200.00"),
+            created_at=cls._local_datetime(cls.old_day, 9),
+            payments=[
+                ("200.00", PosPayment.METHOD_CASH, cls._local_datetime(cls.old_day, 10)),
+            ],
+        )
+        old_paid_invoice = cls.create_invoice(
+            branch=cls.branch_a,
+            customer=cls.customer_a,
+            actor=cls.staff_a,
+            invoice_number="DASH-A-DELIVERED",
+            total=Decimal("1000.00"),
+            paid=Decimal("1000.00"),
+            created_at=cls._local_datetime(cls.old_day, 11),
+            payments=[
+                ("1000.00", PosPayment.METHOD_CASH, cls._local_datetime(cls.old_day, 12)),
+            ],
+        )
+
+        BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.product,
+            quantity_on_hand=3,
+            quantity_reserved=2,
+            reorder_level=5,
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=product_b,
+            quantity_on_hand=10,
+            quantity_reserved=5,
+            reorder_level=5,
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_b,
+            product=product_b,
+            quantity_on_hand=1,
+            quantity_reserved=0,
+            reorder_level=2,
+        )
+
+        Order.objects.create(
+            branch=cls.branch_a,
+            invoice=cls.invoice_a,
+            customer=cls.customer_a,
+            sales_executive=cls.staff_a,
+            created_by=cls.staff_a,
+            status=ORDER_AWAITING_SOURCING,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="dashboard-pending-order",
+        )
+        Order.objects.create(
+            branch=cls.branch_a,
+            invoice=old_paid_invoice,
+            customer=cls.customer_a,
+            sales_executive=cls.staff_a,
+            created_by=cls.staff_a,
+            status=ORDER_DELIVERED,
+            delivered_at=cls._local_datetime(cls.old_day, 15),
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="dashboard-delivered-order",
+        )
+
+        CustomerReturn.objects.create(
+            invoice=cls.invoice_a,
+            invoice_line=cls.invoice_a.lines.first(),
+            branch=cls.branch_a,
+            product=cls.product,
+            actor=cls.staff_a,
+            quantity=1,
+            reason="changed_mind",
+            condition="non_resellable",
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint="dashboard-return",
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.staff_a)
+
+    def dashboard(self, **params):
+        return self.client.get("/api/dashboard/", params)
+
+    def test_custom_filter_separates_billing_and_collection_dates(self):
+        day1 = self.dashboard(
+            preset="custom", start=self.day1.isoformat(), end=self.day1.isoformat()
+        )
+        self.assertEqual(day1.status_code, status.HTTP_200_OK, day1.data)
+        self.assertEqual(day1.data["totals"]["invoice_count"], 1)
+        self.assertEqual(day1.data["totals"]["billed_amount"], "5000.00")
+        self.assertEqual(day1.data["totals"]["net_collected_amount"], "3000.00")
+
+        day2 = self.dashboard(
+            preset="custom", start=self.today.isoformat(), end=self.today.isoformat()
+        )
+        self.assertEqual(day2.status_code, status.HTTP_200_OK, day2.data)
+        self.assertEqual(day2.data["totals"]["invoice_count"], 0)
+        self.assertEqual(day2.data["totals"]["billed_amount"], "0.00")
+        self.assertEqual(day2.data["totals"]["net_collected_amount"], "2000.00")
+
+    def test_today_and_month_use_shop_timezone(self):
+        today = self.dashboard(preset="today")
+        self.assertEqual(today.status_code, status.HTTP_200_OK, today.data)
+        self.assertEqual(today.data["period"]["timezone"], settings.TIME_ZONE)
+        self.assertEqual(today.data["period"]["start_date"], self.today.isoformat())
+        self.assertEqual(today.data["totals"]["net_collected_amount"], "2000.00")
+
+        month = self.dashboard(preset="month")
+        self.assertEqual(month.status_code, status.HTTP_200_OK, month.data)
+        self.assertEqual(
+            month.data["period"]["start_date"], self.today.replace(day=1).isoformat()
+        )
+        day1_in_month = self.day1.month == self.today.month
+        expected_billed = "5000.00" if day1_in_month else "0.00"
+        self.assertEqual(month.data["totals"]["billed_amount"], expected_billed)
+
+    def test_outstanding_is_current_snapshot_and_ignores_date_filter(self):
+        for params in (
+            {},
+            {"preset": "custom", "start": self.day1.isoformat(), "end": self.day1.isoformat()},
+            {"preset": "custom", "start": self.today.isoformat(), "end": self.today.isoformat()},
+        ):
+            response = self.dashboard(**params)
+            self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+            snapshot = response.data["totals"]["outstanding_snapshot"]
+            self.assertEqual(snapshot["outstanding_amount"], "500.00")
+            self.assertEqual(snapshot["outstanding_invoice_count"], 1)
+            self.assertIn("does not change with the date filter", snapshot["note"])
+
+    def test_split_tenders_are_summed_and_refunds_are_explicitly_zero(self):
+        response = self.dashboard(
+            preset="custom", start=self.day1.isoformat(), end=self.day1.isoformat()
+        )
+        totals = response.data["totals"]
+        self.assertEqual(totals["collection_count"], 2)
+        self.assertEqual(totals["gross_collected_amount"], "3000.00")
+        self.assertEqual(totals["refunded_amount"], "0.00")
+        self.assertEqual(totals["net_collected_amount"], "3000.00")
+        by_method = {row["method"]: row["amount"] for row in totals["by_method"]}
+        self.assertEqual(by_method["cash"], "1000.00")
+        self.assertEqual(by_method["card"], "2000.00")
+
+    def test_low_stock_uses_available_stock_after_reservations(self):
+        response = self.dashboard()
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["low_stock"]["count"], 2)
+        by_sku = {row["product_sku"]: row for row in response.data["low_stock"]["items"]}
+        self.assertEqual(by_sku["DASH-SKU-01"]["quantity_available"], 1)
+        self.assertEqual(by_sku["DASH-SKU-02"]["quantity_available"], 5)
+        self.assertTrue(
+            all(row["branch_code"] == "DASH-A" for row in response.data["low_stock"]["items"])
+        )
+
+    def test_pending_orders_exclude_delivered_orders(self):
+        response = self.dashboard()
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        pending = response.data["pending_orders"]
+        self.assertEqual(pending["count"], 1)
+        self.assertEqual(pending["items"][0]["invoice_number"], "DASH-A-1")
+        self.assertEqual(pending["items"][0]["status"], ORDER_AWAITING_SOURCING)
+
+    def test_branch_scope_and_head_office_selection(self):
+        denied = self.dashboard(branch="DASH-B")
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin)
+        branch_b = self.dashboard(
+            preset="custom", start=self.day1.isoformat(), end=self.day1.isoformat(),
+            branch="DASH-B",
+        )
+        self.assertEqual(branch_b.status_code, status.HTTP_200_OK, branch_b.data)
+        self.assertEqual(branch_b.data["scope"]["branch"]["code"], "DASH-B")
+        self.assertEqual(branch_b.data["totals"]["billed_amount"], "9000.00")
+
+        consolidated = self.dashboard(
+            preset="custom", start=self.day1.isoformat(), end=self.day1.isoformat(),
+            branch="all",
+        )
+        self.assertEqual(consolidated.status_code, status.HTTP_200_OK, consolidated.data)
+        self.assertEqual(consolidated.data["scope"]["scope"], "all")
+        self.assertEqual(consolidated.data["totals"]["billed_amount"], "14000.00")
+        self.assertTrue(consolidated.data["capabilities"]["can_select_branch"])
+
+        self.client.force_authenticate(user=self.manager_a)
+        denied_all = self.dashboard(branch="all")
+        self.assertEqual(denied_all.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_permissions_and_filter_validation(self):
+        self.client.force_authenticate(user=self.unassigned)
+        self.assertEqual(self.dashboard().status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.staff_a)
+        self.assertEqual(self.dashboard(preset="yesterday").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.dashboard(preset="custom").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self.dashboard(
+                preset="custom", start=self.today.isoformat(), end=self.day1.isoformat()
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.dashboard(preset="custom", start="29-11-2026", end="29-11-2026").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.client.logout()
+        self.assertEqual(self.dashboard().status_code, status.HTTP_401_UNAUTHORIZED)
 

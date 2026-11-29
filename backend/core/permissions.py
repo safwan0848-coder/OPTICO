@@ -59,6 +59,25 @@ class CanManageTransfers(BasePermission):
         return user.role in roles and bool(user.branch_id)
 
 
+class CanViewFinancialReports(BasePermission):
+    """Assigned billing/management users and head office may read money totals.
+
+    This reuses the existing role and branch-assignment rules: a branch user
+    must have an active assignment, while head office uses the existing
+    ``can_view_all_branches`` capability to select or consolidate branches.
+    """
+
+    message = "You are not authorized to view financial totals."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.can_view_all_branches:
+            return True
+        return user.role in (ROLE_STAFF, ROLE_MANAGER) and bool(user.branch_id)
+
+
 class CanManageCustomers(BasePermission):
     """Assigned branch staff/managers register and edit shared customers.
 

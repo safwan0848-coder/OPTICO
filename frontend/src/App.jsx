@@ -8,6 +8,7 @@ import CustomerFormPage from "./pages/CustomerForm";
 import CustomerReturnDetailsPage from "./pages/CustomerReturnDetails";
 import CustomerReturnFormPage from "./pages/CustomerReturnForm";
 import CustomersPage from "./pages/Customers";
+import DashboardPage from "./pages/Dashboard";
 import LoginPage from "./pages/Login";
 import PrescriptionDetailsPage from "./pages/PrescriptionDetails";
 import PrescriptionFormPage from "./pages/PrescriptionForm";
@@ -98,6 +99,10 @@ function AppRoutes() {
               <LoginPage />
             )
           }
+        />
+        <Route
+          path="/dashboard"
+          element={protect(<DashboardPage />)}
         />
         <Route
           path="/pos"

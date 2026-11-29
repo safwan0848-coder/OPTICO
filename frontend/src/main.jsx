@@ -11,6 +11,7 @@ import "./branch-management.css";
 import "./transfer.css";
 import "./excelImport.css";
 import "./vendorPurchases.css";
+import "./reportsDashboard.css";
 
 createRoot(document.getElementById("root")).render(
   <React.StrictMode>

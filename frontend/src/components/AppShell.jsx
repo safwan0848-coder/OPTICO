@@ -37,7 +37,9 @@ export default function AppShell({ children, contentClassName = "" }) {
 
         <nav className="app-nav" aria-label="Primary navigation">
           <p className="app-nav-heading">Store operations</p>
-          <span className="app-nav-link app-nav-link-disabled">Dashboard</span>
+          <NavLink to="/dashboard" end className={navClass}>
+            Dashboard
+          </NavLink>
 
           <p className="app-nav-heading">Inventory</p>
           <NavLink to="/catalog" end className={navClass}>
@@ -124,6 +126,9 @@ export default function AppShell({ children, contentClassName = "" }) {
       <div className="app-main">
         <header className="app-topbar">
           <nav className="app-mobile-nav" aria-label="Compact navigation">
+            <NavLink to="/dashboard" end className={navClass}>
+              Dashboard
+            </NavLink>
             <NavLink to="/catalog" end className={navClass}>
               Catalog
             </NavLink>

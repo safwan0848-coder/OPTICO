@@ -14,6 +14,7 @@ from .branch_access import (
     resolve_stock_branch_for_write,
     stock_queryset_for,
 )
+from .dashboard_service import build_dashboard_summary
 from .models import (
     Branch,
     BranchStock,
@@ -43,6 +44,7 @@ from .permissions import (
     CanPostStockEntry,
     CanReadPrescriptions,
     CanRecordPrescriptions,
+    CanViewFinancialReports,
     IsSuperAdmin,
 )
 from .serializers import (
@@ -113,6 +115,15 @@ class RefreshView(TokenRefreshView):
 class MeView(APIView):
     def get(self, request):
         return Response(UserSerializer(request.user).data)
+
+
+class DashboardSummaryView(APIView):
+    """Read-only, branch-scoped totals and operational dashboard cards."""
+
+    permission_classes = [IsAuthenticated, CanViewFinancialReports]
+
+    def get(self, request):
+        return Response(build_dashboard_summary(request.user, request.query_params))
 
 
 class BranchListView(generics.ListCreateAPIView):
