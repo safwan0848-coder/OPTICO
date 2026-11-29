@@ -38,6 +38,48 @@ function newTender(method = "cash", amount = "") {
   return { method, amount: String(amount), reference: "" };
 }
 
+const REFUND_REASONS = [
+  { value: "customer_request", label: "Customer request" },
+  { value: "invoice_cancellation", label: "Invoice cancellation" },
+  { value: "other", label: "Other" },
+];
+
+const CANCELLATION_REASONS = [
+  { value: "customer_request", label: "Customer request" },
+  { value: "data_error", label: "Data entry error" },
+  { value: "other", label: "Other" },
+];
+
+function numeric(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : 0;
+}
+
+function reasonLabel(value, reasons) {
+  return reasons.find((reason) => reason.value === value)?.label || value || "—";
+}
+
+function newRefundTender(method = "cash", paymentId = "") {
+  return {
+    payment: paymentId === "" || paymentId === null ? "" : String(paymentId),
+    method,
+    amount: "",
+    reference: "",
+  };
+}
+
+function refundedAgainstPayment(invoice, paymentId) {
+  if (paymentId === "" || paymentId === null) return 0;
+  return (invoice?.refunds || []).reduce(
+    (total, batch) =>
+      total +
+      (batch.tenders || [])
+        .filter((tender) => Number(tender.payment) === Number(paymentId))
+        .reduce((sum, tender) => sum + numeric(tender.amount), 0),
+    0,
+  );
+}
+
 /** Client-side guard that mirrors the server's external-line requirement. */
 function externalLineIssue(line) {
   if (line.fulfillment !== FULFILLMENT_EXTERNAL) return "";
@@ -66,8 +108,9 @@ export default function PosCheckoutPage() {
   const canLinkPrescriptions = prescriptionCapabilities.canView;
   const isSuperAdmin = Boolean(capabilities.isSuperAdmin || user?.is_superuser);
   const assignedBranchCode = user?.branch?.code || "";
-  const canRecordReturn =
+  const canManageReversals =
     isSuperAdmin || (user?.role === "manager" && Boolean(assignedBranchCode));
+  const canRecordReturn = canManageReversals;
 
   const [branches, setBranches] = useState([]);
   const [branchCode, setBranchCode] = useState(assignedBranchCode);
@@ -116,6 +159,24 @@ export default function PosCheckoutPage() {
   const [invoice, setInvoice] = useState(null);
   const [refreshingInvoice, setRefreshingInvoice] = useState(false);
   const [invoiceReturns, setInvoiceReturns] = useState([]);
+  const [invoiceActionError, setInvoiceActionError] = useState("");
+
+  const [refundOpen, setRefundOpen] = useState(false);
+  const [refundSaving, setRefundSaving] = useState(false);
+  const [refundTenders, setRefundTenders] = useState([]);
+  const [refundReason, setRefundReason] = useState("customer_request");
+  const [refundReference, setRefundReference] = useState("");
+  const [refundNote, setRefundNote] = useState("");
+  const [refundRetryUuid, setRefundRetryUuid] = useState("");
+  const [refundDialogError, setRefundDialogError] = useState("");
+
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [cancelSaving, setCancelSaving] = useState(false);
+  const [cancelReason, setCancelReason] = useState("customer_request");
+  const [cancelReference, setCancelReference] = useState("");
+  const [cancelNote, setCancelNote] = useState("");
+  const [cancelRetryUuid, setCancelRetryUuid] = useState("");
+  const [cancelDialogError, setCancelDialogError] = useState("");
 
   const scanRef = useRef(null);
   const sellingBranchCode = isSuperAdmin ? branchCode : assignedBranchCode;
@@ -291,13 +352,26 @@ export default function PosCheckoutPage() {
         event.preventDefault();
         scanRef.current?.focus();
       }
-      if (event.key === "Escape" && customerOpen) {
+      if (event.key === "Escape" && customerOpen && !registering) {
         setCustomerOpen(false);
+      }
+      if (event.key === "Escape" && refundOpen && !refundSaving) {
+        setRefundOpen(false);
+      }
+      if (event.key === "Escape" && cancelOpen && !cancelSaving) {
+        setCancelOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [customerOpen]);
+  }, [
+    cancelOpen,
+    cancelSaving,
+    customerOpen,
+    refundOpen,
+    refundSaving,
+    registering,
+  ]);
 
   const cartLines = useMemo(() => Object.values(cart), [cart]);
   const initialTenderTotal = useMemo(
@@ -308,6 +382,102 @@ export default function PosCheckoutPage() {
     () => balanceTenders.reduce((sum, tender) => sum + (Number(tender.amount) || 0), 0),
     [balanceTenders],
   );
+
+  const originalPayments = useMemo(
+    () =>
+      (invoice?.original_payment_breakdown || invoice?.payments || []).map((payment) => ({
+        id: payment.payment_id ?? payment.id,
+        method: payment.method,
+        amount: numeric(payment.amount),
+        reference: payment.reference || "",
+      })),
+    [invoice],
+  );
+  const refundMethodOptions = useMemo(
+    () =>
+      (invoice?.refund_pending_by_method || []).map((row) => ({
+        method: row.method,
+        label: row.label || paymentMethodLabel(row.method),
+        cap: numeric(row.amount),
+      })),
+    [invoice],
+  );
+  const remainingRefundable = Math.max(
+    0,
+    numeric(
+      invoice?.remaining_refundable_amount ??
+        invoice?.refund_pending_amount ??
+        invoice?.paid,
+    ),
+  );
+  const refundTotal = refundTenders.reduce(
+    (sum, tender) => sum + numeric(tender.amount),
+    0,
+  );
+
+  function refundLimitForRow(index) {
+    const row = refundTenders[index];
+    if (!row) return 0;
+    const methodCap = refundMethodOptions.find(
+      (option) => option.method === row.method,
+    )?.cap;
+    if (methodCap === undefined) return 0;
+    const sameMethod = refundTenders.reduce(
+      (sum, tender, rowIndex) =>
+        rowIndex !== index && tender.method === row.method
+          ? sum + numeric(tender.amount)
+          : sum,
+      0,
+    );
+    let limit = Math.max(0, methodCap - sameMethod);
+    const payment = originalPayments.find(
+      (candidate) => String(candidate.id) === String(row.payment),
+    );
+    if (payment) {
+      const alreadyRefunded = refundedAgainstPayment(invoice, payment.id);
+      const samePayment = refundTenders.reduce(
+        (sum, tender, rowIndex) =>
+          rowIndex !== index && String(tender.payment) === String(row.payment)
+            ? sum + numeric(tender.amount)
+            : sum,
+        0,
+      );
+      limit = Math.min(
+        limit,
+        Math.max(0, numeric(payment.amount) - alreadyRefunded - samePayment),
+      );
+    }
+    return Number(limit.toFixed(2));
+  }
+
+  const refundIssues = useMemo(() => {
+    const issues = [];
+    if (refundTenders.length === 0) {
+      issues.push("Add at least one refund tender.");
+    }
+    if (refundTotal > remainingRefundable + 0.001) {
+      issues.push(
+        `Refund total cannot exceed the remaining ${formatCurrency(remainingRefundable)}.`,
+      );
+    }
+    refundTenders.forEach((tender, index) => {
+      const amount = numeric(tender.amount);
+      const limit = refundLimitForRow(index);
+      if (amount <= 0) {
+        issues.push(`Enter an amount for refund tender ${index + 1}.`);
+      } else if (amount > limit + 0.001) {
+        issues.push(
+          `Refund tender ${index + 1} exceeds its remaining ${formatCurrency(limit)} cap.`,
+        );
+      }
+      if (tender.method !== "cash" && !String(tender.reference || "").trim()) {
+        issues.push(`Add a reference for refund tender ${index + 1}.`);
+      }
+    });
+    return issues;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invoice, originalPayments, refundMethodOptions, refundTenders, remainingRefundable]);
+
   const currentQuoteKey = useMemo(
     () =>
       JSON.stringify({
@@ -755,10 +925,174 @@ export default function PosCheckoutPage() {
       const { data } = await api.get(`/pos/invoices/${invoice.id}/`, { params });
       setInvoice(data);
       setFinalizeError("");
+      setInvoiceActionError("");
     } catch (err) {
       fail(err, "The invoice could not be refreshed.", setFinalizeError);
     } finally {
       setRefreshingInvoice(false);
+    }
+  }
+
+  function openRefundDialog() {
+    if (!invoice?.id || !canManageReversals || remainingRefundable <= 0) return;
+    const options = refundMethodOptions.filter((option) => option.cap > 0);
+    const tenders = options.map((option) => {
+      const payment = originalPayments.find((item) => item.method === option.method);
+      return newRefundTender(option.method, payment?.id ?? "");
+    });
+    setRefundTenders(tenders.length > 0 ? tenders : [newRefundTender()]);
+    setRefundReason(
+      invoice.is_cancelled ? "invoice_cancellation" : "customer_request",
+    );
+    setRefundReference("");
+    setRefundNote("");
+    setRefundDialogError("");
+    setRefundRetryUuid(window.crypto.randomUUID());
+    setInvoiceActionError("");
+    setRefundOpen(true);
+  }
+
+  function closeRefundDialog() {
+    if (!refundSaving) setRefundOpen(false);
+  }
+
+  function updateRefundTender(index, field, value) {
+    setRefundTenders((current) =>
+      current.map((tender, rowIndex) => {
+        if (rowIndex !== index) return tender;
+        const next = { ...tender, [field]: value };
+        if (field === "method") {
+          const payment = originalPayments.find((item) => item.method === value);
+          next.payment = payment ? String(payment.id) : "";
+          next.reference = "";
+        }
+        return next;
+      }),
+    );
+    setRefundRetryUuid("");
+  }
+
+  function addRefundTender() {
+    const options = refundMethodOptions.filter((option) => option.cap > 0);
+    const option =
+      options.find(
+        (candidate) =>
+          !refundTenders.some((tender) => tender.method === candidate.method),
+      ) || options[0];
+    const usedPayments = refundTenders
+      .filter((tender) => tender.method === option?.method)
+      .map((tender) => String(tender.payment));
+    const payment = originalPayments.find(
+      (item) =>
+        item.method === option?.method && !usedPayments.includes(String(item.id)),
+    );
+    setRefundTenders((current) => [
+      ...current,
+      newRefundTender(option?.method || "cash", payment?.id ?? ""),
+    ]);
+    setRefundRetryUuid("");
+  }
+
+  function removeRefundTender(index) {
+    setRefundTenders((current) => current.filter((_, rowIndex) => rowIndex !== index));
+    setRefundRetryUuid("");
+  }
+
+  async function submitRefund(event) {
+    event.preventDefault();
+    if (!invoice?.id || refundSaving || !canManageReversals) return;
+    if (refundIssues.length > 0) {
+      setRefundDialogError(refundIssues[0]);
+      return;
+    }
+    const tenders = refundTenders.map((tender) => ({
+      ...(tender.payment ? { payment: Number(tender.payment) } : {}),
+      method: tender.method,
+      amount: numeric(tender.amount).toFixed(2),
+      reference: String(tender.reference || "").trim(),
+    }));
+    const requestKey = refundRetryUuid || window.crypto.randomUUID();
+    setRefundRetryUuid(requestKey);
+    const payload = {
+      tenders,
+      reason: refundReason,
+      reference: refundReference.trim(),
+      note: refundNote.trim(),
+      retry_uuid: requestKey,
+    };
+    if (isSuperAdmin) payload.branch = sellingBranchCode;
+    try {
+      setRefundSaving(true);
+      setRefundDialogError("");
+      setInvoiceActionError("");
+      const { data } = await api.post(
+        `/pos/invoices/${invoice.id}/refunds/`,
+        payload,
+      );
+      setInvoice(data);
+      setRefundRetryUuid("");
+      setRefundOpen(false);
+      setNotice(
+        data.replayed
+          ? `Refund ${formatCurrency(data.refund?.amount)} was already recorded.`
+          : `Refund of ${formatCurrency(data.refund?.amount)} recorded.`,
+      );
+    } catch (err) {
+      if (err?.response?.status === 409) setRefundRetryUuid("");
+      fail(err, "The refund could not be recorded.", setRefundDialogError);
+    } finally {
+      setRefundSaving(false);
+    }
+  }
+
+  function openCancelDialog() {
+    if (!invoice?.id || !canManageReversals || invoice.is_cancelled) return;
+    setCancelReason("customer_request");
+    setCancelReference("");
+    setCancelNote("");
+    setCancelDialogError("");
+    setCancelRetryUuid(window.crypto.randomUUID());
+    setInvoiceActionError("");
+    setCancelOpen(true);
+  }
+
+  function closeCancelDialog() {
+    if (!cancelSaving) setCancelOpen(false);
+  }
+
+  async function submitCancel(event) {
+    event.preventDefault();
+    if (!invoice?.id || cancelSaving || !canManageReversals) return;
+    const requestKey = cancelRetryUuid || window.crypto.randomUUID();
+    setCancelRetryUuid(requestKey);
+    const payload = {
+      reason: cancelReason,
+      reference: cancelReference.trim(),
+      note: cancelNote.trim(),
+      retry_uuid: requestKey,
+    };
+    if (isSuperAdmin) payload.branch = sellingBranchCode;
+    try {
+      setCancelSaving(true);
+      setCancelDialogError("");
+      setInvoiceActionError("");
+      const { data } = await api.post(
+        `/pos/invoices/${invoice.id}/cancel/`,
+        payload,
+      );
+      setInvoice(data);
+      setCancelRetryUuid("");
+      setCancelOpen(false);
+      setNotice(
+        numeric(data.refund_pending_amount) > 0
+          ? `Invoice ${data.invoice_number} cancelled. ${formatCurrency(data.refund_pending_amount)} is refund pending.`
+          : `Invoice ${data.invoice_number} cancelled.`,
+      );
+    } catch (err) {
+      if (err?.response?.status === 409) setCancelRetryUuid("");
+      fail(err, "The invoice could not be cancelled.", setCancelDialogError);
+    } finally {
+      setCancelSaving(false);
     }
   }
 
@@ -792,6 +1126,12 @@ export default function PosCheckoutPage() {
     setInitialTenders([newTender()]);
     setBalanceTenders([newTender()]);
     setFinalizeError("");
+    setInvoiceActionError("");
+    setRefundOpen(false);
+    setCancelOpen(false);
+    setRefundTenders([]);
+    setRefundRetryUuid("");
+    setCancelRetryUuid("");
     setNotice("Ready for a new sale.");
     setSearchError("");
   }
@@ -1911,21 +2251,53 @@ export default function PosCheckoutPage() {
 
                 {invoice && (
                   <section className="bg-surface-container-lowest p-space-md rounded-xl shadow-sm flex flex-col gap-space-sm" aria-label="Finalized invoice">
-                    <div className="p-space-sm rounded-lg bg-tertiary-container text-tertiary-fixed-dim">
-                      <div className="font-label-sm text-label-sm uppercase">
-                        {invoice.status === "paid" ? "Paid · invoice issued" : "Advance received · balance due"}
+                    <div className="p-space-md rounded-xl bg-surface-container-low flex flex-col gap-space-sm">
+                      <div className="flex items-start justify-between gap-space-sm flex-wrap">
+                        <div className="flex items-start gap-space-sm">
+                          <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${invoice.is_cancelled ? "bg-error-container text-error" : "bg-tertiary-container text-tertiary-fixed-dim"}`}>
+                            <span className="material-symbols-outlined text-[22px]">
+                              {invoice.is_cancelled ? "cancel" : "verified"}
+                            </span>
+                          </div>
+                          <div className="flex flex-col gap-0.5">
+                            <div className="flex items-center gap-space-xs flex-wrap">
+                              <span className={`font-label-sm text-label-sm uppercase font-semibold px-2 py-0.5 rounded-full ${invoice.is_cancelled ? "bg-error-container text-on-error-container" : "bg-tertiary-container text-tertiary-fixed-dim"}`}>
+                                {invoice.is_cancelled ? "Cancelled · stock reversed" : invoice.status === "paid" ? "Paid · invoice issued" : "Advance received · balance due"}
+                              </span>
+                              {invoice.refund_pending_status === "refund_pending" && (
+                                <span className="font-label-sm text-label-sm uppercase font-semibold px-2 py-0.5 rounded-full bg-error-container text-on-error-container">
+                                  Refund pending · {formatCurrency(invoice.refund_pending_amount)}
+                                </span>
+                              )}
+                              {invoice.refund_pending_status === "refund_complete" && (
+                                <span className="font-label-sm text-label-sm uppercase font-semibold px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed">
+                                  Refund complete
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-headline-md text-headline-md font-bold text-on-surface">
+                              {invoice.invoice_number}
+                            </div>
+                          </div>
+                        </div>
+                        {finalizedOrderId && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/orders/${finalizedOrderId}`)}
+                            className="h-8 px-space-sm rounded-lg bg-secondary text-on-secondary font-label-sm text-label-sm font-semibold"
+                          >
+                            Open fulfillment order #{finalizedOrderId}
+                          </button>
+                        )}
                       </div>
-                      <div className="font-headline-md text-headline-md font-bold">
-                        {invoice.invoice_number}
-                      </div>
-                      {finalizedOrderId && (
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/orders/${finalizedOrderId}`)}
-                          className="mt-space-xs h-8 px-space-sm rounded-lg bg-secondary text-on-secondary font-label-sm text-label-sm font-semibold"
-                        >
-                          Open fulfillment order #{finalizedOrderId}
-                        </button>
+                      {invoice.is_cancelled && invoice.cancellation && (
+                        <div className="p-space-sm rounded-lg bg-surface-container-lowest font-body-sm text-body-sm text-on-surface-variant">
+                          Cancelled {formatOrderDate(invoice.cancellation.cancelled_at, true)} · {reasonLabel(invoice.cancellation.reason, CANCELLATION_REASONS)}
+                          {invoice.cancellation.reference ? ` · Ref ${invoice.cancellation.reference}` : ""}
+                          <span className="block mt-0.5">
+                            Cancellation reverses stock only; recorded refunds are posted separately.
+                          </span>
+                        </div>
                       )}
                     </div>
                     <div className="flex flex-wrap justify-between gap-space-sm font-body-sm text-body-sm text-on-surface-variant">
@@ -1963,7 +2335,16 @@ export default function PosCheckoutPage() {
                       <div className="flex justify-between"><span>GST</span><strong>{formatCurrency(invoice.gst_amount)}</strong></div>
                       <div className="flex justify-between font-semibold text-on-surface"><span>Invoice total</span><strong>{formatCurrency(invoice.total)}</strong></div>
                       <div className="flex justify-between"><span>Paid</span><strong className="text-tertiary-container">{formatCurrency(invoice.paid)}</strong></div>
-                      <div className="flex justify-between"><span>Balance due</span><strong className={Number(invoice.balance) > 0 ? "text-error" : "text-tertiary-container"}>{formatCurrency(invoice.balance)}</strong></div>
+                      <div className="flex justify-between"><span>Balance due</span><strong className={Number(invoice.balance) > 0 && !invoice.is_cancelled ? "text-error" : "text-tertiary-container"}>{formatCurrency(invoice.balance)}</strong></div>
+                      <div className="flex justify-between"><span>Recorded refunds</span><strong>{formatCurrency(invoice.refunded_amount)}</strong></div>
+                      {invoice.is_cancelled && (
+                        <div className="flex justify-between">
+                          <span>Refund pending</span>
+                          <strong className={numeric(invoice.refund_pending_amount) > 0 ? "text-error" : "text-tertiary-container"}>
+                            {formatCurrency(invoice.refund_pending_amount)}
+                          </strong>
+                        </div>
+                      )}
                       <div className="flex justify-between"><span>Invoice status</span><strong className="capitalize">{invoice.status.replaceAll("_", " ")}</strong></div>
                     </div>
                     <div className="flex flex-col gap-space-xs">
@@ -1988,6 +2369,78 @@ export default function PosCheckoutPage() {
                         </div>
                       ))}
                     </div>
+                    {invoice.is_cancelled && numeric(invoice.refund_pending_amount) > 0 && (
+                      <div className="p-space-md rounded-xl bg-error-container/70 flex flex-col gap-space-sm">
+                        <div className="flex items-center gap-space-sm">
+                          <span className="material-symbols-outlined text-error text-[20px]">error_outline</span>
+                          <div className="flex flex-col">
+                            <span className="font-label-sm text-label-sm font-bold uppercase text-on-error-container">
+                              Outstanding refund due to customer
+                            </span>
+                            <span className="font-body-sm text-body-sm text-on-error-container">
+                              Cancelled on {formatOrderDate(invoice.cancellation?.cancelled_at, true)} · money not yet returned
+                            </span>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                          {(invoice.refund_pending_by_method || []).map((row) => (
+                            <div key={row.method} className="p-space-sm rounded-lg bg-surface-container-lowest flex items-center justify-between gap-space-sm">
+                              <span className="font-label-md text-label-md text-on-surface-variant">{row.label || paymentMethodLabel(row.method)}</span>
+                              <strong className="font-mono text-on-surface">{formatCurrency(row.amount)}</strong>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-col gap-space-xs">
+                      <div className="flex items-center justify-between gap-space-sm flex-wrap">
+                        <div className="flex items-center gap-space-sm">
+                          <h4 className="font-label-md text-label-md font-semibold text-on-surface mb-0">
+                            Refund History
+                          </h4>
+                          <span className="px-space-xs py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm">
+                            {invoice.refunds?.length || 0} batches
+                          </span>
+                        </div>
+                        <span className="font-label-sm text-label-sm text-on-surface-variant uppercase">
+                          {formatCurrency(invoice.refunded_amount)} recorded
+                        </span>
+                      </div>
+                      {(invoice.refunds || []).length === 0 ? (
+                        <div className="p-space-sm rounded-lg bg-surface-container-low font-body-sm text-body-sm text-on-surface-variant">
+                          No money has been refunded for this invoice yet.
+                        </div>
+                      ) : (
+                        invoice.refunds.map((batch) => (
+                          <div key={batch.id} className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-space-xs">
+                            <div className="flex items-center justify-between gap-space-sm flex-wrap">
+                              <span className="font-label-md text-label-md font-semibold text-on-surface">
+                                {reasonLabel(batch.reason, REFUND_REASONS)} · {formatOrderDate(batch.refunded_at, true)}
+                              </span>
+                              <strong className="font-mono text-on-surface">{formatCurrency(batch.amount)}</strong>
+                            </div>
+                            <div className="font-body-sm text-body-sm text-on-surface-variant">
+                              {batch.reference ? `Ref ${batch.reference} · ` : ""}
+                              Recorded by {batch.actor?.full_name || batch.actor?.email || "staff"}
+                            </div>
+                            <div className="flex flex-col gap-1">
+                              {(batch.tenders || []).map((tender) => (
+                                <div key={tender.id} className="p-2 rounded-lg bg-surface-container-lowest flex items-center justify-between gap-space-sm">
+                                  <span className="font-body-sm text-body-sm text-on-surface-variant">
+                                    {paymentMethodLabel(tender.method)}
+                                    {tender.reference ? ` · Ref ${tender.reference}` : ""}
+                                  </span>
+                                  <strong className="font-mono text-on-surface">{formatCurrency(tender.amount)}</strong>
+                                </div>
+                              ))}
+                            </div>
+                            {batch.note && (
+                              <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">{batch.note}</p>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
                     <div className="flex flex-col gap-space-xs">
                       <div className="flex items-center justify-between gap-space-sm flex-wrap">
                         <div className="flex items-center gap-space-sm">
@@ -2001,12 +2454,14 @@ export default function PosCheckoutPage() {
                         <button
                           type="button"
                           onClick={openReturnForm}
-                          disabled={!canRecordReturn}
+                          disabled={!canRecordReturn || invoice.is_cancelled}
                           className="h-9 px-space-md rounded-lg bg-secondary text-on-secondary font-label-md text-label-md font-semibold inline-flex items-center gap-1.5"
                           title={
-                            canRecordReturn
-                              ? "Record a return against an invoice line"
-                              : "Only Shop Managers and Super Admin can record returns"
+                            !canRecordReturn
+                              ? "Only Shop Managers and Super Admin can record returns"
+                              : invoice.is_cancelled
+                                ? "Stock was already reversed by the cancellation"
+                                : "Record a return against an invoice line"
                           }
                         >
                           <span className="material-symbols-outlined text-[18px]">assignment_return</span>
@@ -2016,6 +2471,11 @@ export default function PosCheckoutPage() {
                       {!canRecordReturn && (
                         <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">
                           Return records are read-only for your role. A Shop Manager or Super Admin must record the return.
+                        </p>
+                      )}
+                      {canRecordReturn && invoice.is_cancelled && (
+                        <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">
+                          Returns are closed after cancellation; stock was reversed with the cancellation record.
                         </p>
                       )}
                       {invoiceReturns.length === 0 ? (
@@ -2044,7 +2504,7 @@ export default function PosCheckoutPage() {
                         ))
                       )}
                     </div>
-                    {Number(invoice.balance) > 0 ? (
+                    {Number(invoice.balance) > 0 && !invoice.is_cancelled ? (
                       <div className="p-space-md rounded-xl bg-surface-container-low flex flex-col gap-space-sm">
                         <div className="flex items-center justify-between gap-space-xs">
                           <h4 className="font-headline-md text-headline-md text-on-surface mb-0">
@@ -2199,36 +2659,91 @@ export default function PosCheckoutPage() {
                             : `Collect ${formatCurrency(balanceTenderTotal)} balance`}
                         </button>
                       </div>
+                    ) : invoice.is_cancelled ? (
+                      <div className="p-space-md rounded-xl bg-error-container/60 flex items-center gap-space-sm">
+                        <span className="material-symbols-outlined text-error text-[20px]">block</span>
+                        <div className="flex flex-col">
+                          <span className="font-label-sm text-label-sm uppercase font-bold text-on-error-container">
+                            Balance collection closed
+                          </span>
+                          <span className="font-body-sm text-body-sm text-on-error-container">
+                            {numeric(invoice.cancellation?.outstanding_at_cancellation) > 0
+                              ? `${formatCurrency(invoice.cancellation.outstanding_at_cancellation)} was outstanding at cancellation and was never collected.`
+                              : "Cancelled invoice · no further payment can be collected."}
+                          </span>
+                        </div>
+                      </div>
                     ) : (
                       <div className="p-space-sm rounded-lg bg-tertiary-container/10 text-tertiary-container font-label-md text-label-md font-semibold">
                         Invoice fully settled · balance ₹0.00
                       </div>
                     )}
-                    {finalizeError && (
-                      <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
-                        {finalizeError}
+                    <div className="p-space-sm rounded-xl bg-surface-container-low flex flex-col gap-space-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-space-sm">
+                        <div className="flex flex-wrap items-center gap-space-xs">
+                          <button
+                            type="button"
+                            onClick={openCancelDialog}
+                            disabled={!canManageReversals || invoice.is_cancelled || cancelSaving || refundSaving}
+                            className="h-9 px-space-md rounded-lg bg-surface-container-lowest hover:bg-error-container text-on-surface hover:text-on-error-container font-label-md text-label-md font-semibold inline-flex items-center gap-1.5 shadow-sm"
+                            title={
+                              !canManageReversals
+                                ? "Only Shop Managers and Super Admin can cancel invoices"
+                                : invoice.is_cancelled
+                                  ? "This invoice is already cancelled"
+                                  : "Cancel the invoice and reverse eligible stock"
+                            }
+                          >
+                            <span className="material-symbols-outlined text-[17px]">cancel</span>
+                            Cancel Invoice
+                          </button>
+                          <button
+                            type="button"
+                            onClick={openRefundDialog}
+                            disabled={!canManageReversals || remainingRefundable <= 0 || refundSaving || cancelSaving}
+                            className="h-9 px-space-md rounded-lg bg-secondary hover:bg-on-secondary-container text-on-secondary font-label-md text-label-md font-semibold inline-flex items-center gap-1.5 shadow-sm"
+                            title={
+                              !canManageReversals
+                                ? "Only Shop Managers and Super Admin can record refunds"
+                                : remainingRefundable <= 0
+                                  ? "No refundable amount remains"
+                                  : "Record money returned against the original tender modes"
+                            }
+                          >
+                            <span className="material-symbols-outlined text-[17px]">payback</span>
+                            Issue Refund
+                            {remainingRefundable > 0 && ` · ${formatCurrency(remainingRefundable)}`}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-space-xs">
+                          <button
+                            type="button"
+                            onClick={refreshInvoice}
+                            disabled={refreshingInvoice}
+                            className="h-9 px-space-md rounded-lg bg-surface-container-lowest hover:bg-surface-container-high text-on-surface font-label-md text-label-md inline-flex items-center gap-1.5"
+                          >
+                            <span className="material-symbols-outlined text-[17px]">refresh</span>
+                            {refreshingInvoice ? "Refreshing…" : "Refresh invoice"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={startNewSale}
+                            className="h-9 px-space-md rounded-lg bg-primary hover:bg-inverse-surface text-on-primary font-label-md text-label-md inline-flex items-center gap-1.5"
+                          >
+                            <span className="material-symbols-outlined text-[17px]">add_circle</span>
+                            Start new sale
+                          </button>
+                        </div>
                       </div>
-                    )}
-                    <div className="flex gap-space-sm">
-                      <button
-                        type="button"
-                        onClick={refreshInvoice}
-                        disabled={refreshingInvoice}
-                        className="flex-1 h-10 rounded-lg bg-surface-container text-on-surface font-label-md text-label-md"
-                      >
-                        {refreshingInvoice ? "Refreshing…" : "Refresh invoice"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={startNewSale}
-                        className="flex-1 h-10 rounded-lg bg-primary text-on-primary font-label-md text-label-md"
-                      >
-                        Start new sale
-                      </button>
+                      {!canManageReversals && (
+                        <p className="font-body-sm text-body-sm text-on-surface-variant mb-0">
+                          Cancellation and refund records are manager-only. Your role has read-only access.
+                        </p>
+                      )}
                     </div>
-                    {finalizeError && (
+                    {(finalizeError || invoiceActionError) && (
                       <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
-                        {finalizeError}
+                        {invoiceActionError || finalizeError}
                       </div>
                     )}
                   </section>
@@ -2594,6 +3109,454 @@ export default function PosCheckoutPage() {
                   Cancel
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {refundOpen && invoice && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-space-md bg-inverse-surface/40 backdrop-blur-md">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="refund-dialog-title"
+              className="w-full max-w-[760px] max-h-[92vh] flex flex-col bg-surface-container-lowest rounded-xl shadow-2xl overflow-hidden"
+            >
+              <form onSubmit={submitRefund} className="flex flex-col min-h-0">
+                <div className="px-space-lg py-space-md bg-surface-container-low flex items-start justify-between gap-space-md">
+                  <div className="flex items-start gap-space-md">
+                    <div className="w-10 h-10 rounded-xl bg-secondary-fixed text-secondary flex items-center justify-center shrink-0 shadow-sm mt-0.5">
+                      <span className="material-symbols-outlined text-[22px]">payback</span>
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-space-sm flex-wrap">
+                        <h2
+                          id="refund-dialog-title"
+                          className="font-headline-md text-headline-md text-on-surface font-semibold tracking-tight mb-0"
+                        >
+                          Issue refund · {invoice.invoice_number}
+                        </h2>
+                        <span className="font-label-sm text-label-sm uppercase font-semibold px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed">
+                          Original tender modes
+                        </span>
+                      </div>
+                      <p className="font-body-sm text-body-sm text-on-surface-variant max-w-xl mb-0">
+                        Record the money actually returned. Each mode is capped by its
+                        remaining refundable amount from the original sale.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close refund dialog"
+                    onClick={closeRefundDialog}
+                    disabled={refundSaving}
+                    className="w-8 h-8 rounded-lg bg-surface hover:bg-surface-container-high text-on-surface flex items-center justify-center shrink-0"
+                  >
+                    <span className="material-symbols-outlined text-[20px]">close</span>
+                  </button>
+                </div>
+
+                <div className="px-space-lg py-space-md flex flex-col gap-space-md overflow-y-auto">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-space-sm">
+                    <div className="p-space-sm rounded-xl bg-surface-container-low flex flex-col">
+                      <span className="font-label-sm text-label-sm uppercase font-semibold text-on-surface-variant">
+                        Refundable now
+                      </span>
+                      <strong className="font-numeric-stat text-body-lg text-on-surface">
+                        {formatCurrency(remainingRefundable)}
+                      </strong>
+                    </div>
+                    <div className="p-space-sm rounded-xl bg-surface-container-low flex flex-col">
+                      <span className="font-label-sm text-label-sm uppercase font-semibold text-on-surface-variant">
+                        Originally paid
+                      </span>
+                      <strong className="font-numeric-stat text-body-lg text-on-surface">
+                        {formatCurrency(invoice.paid)}
+                      </strong>
+                    </div>
+                    <div className="p-space-sm rounded-xl bg-error-container/60 flex flex-col">
+                      <span className="font-label-sm text-label-sm uppercase font-semibold text-on-error-container">
+                        Already refunded
+                      </span>
+                      <strong className="font-numeric-stat text-body-lg text-on-error-container">
+                        {formatCurrency(invoice.refunded_amount)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-space-xs">
+                    <span className="font-label-sm text-label-sm uppercase font-bold text-on-surface-variant">
+                      Original payment record
+                    </span>
+                    {originalPayments.map((payment) => (
+                      <div key={payment.id} className="p-2 rounded-lg bg-surface-container-low flex items-center justify-between gap-space-sm">
+                        <div className="flex items-center gap-space-sm min-w-0">
+                          <span className="material-symbols-outlined text-secondary text-[20px]">
+                            {payment.method === "cash" ? "account_balance_wallet" : "credit_card"}
+                          </span>
+                          <div className="flex flex-col min-w-0">
+                            <span className="font-label-md text-label-md font-semibold text-on-surface">
+                              {paymentMethodLabel(payment.method)} · {formatCurrency(payment.amount)}
+                            </span>
+                            <span className="font-mono text-body-sm text-on-surface-variant truncate">
+                              {payment.reference ? `Ref ${payment.reference}` : `Payment #${payment.id}`}
+                            </span>
+                          </div>
+                        </div>
+                        <strong className="font-mono text-on-surface whitespace-nowrap">
+                          {formatCurrency(Math.max(0, numeric(payment.amount) - refundedAgainstPayment(invoice, payment.id)))} left
+                        </strong>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-col gap-space-sm">
+                    <div className="flex items-center justify-between gap-space-sm flex-wrap">
+                      <span className="font-label-sm text-label-sm uppercase font-bold text-on-surface-variant">
+                        Refund tenders
+                      </span>
+                      <span className="font-body-sm text-body-sm text-on-surface-variant">
+                        Partial or full · one line per original tender
+                      </span>
+                    </div>
+                    {refundTenders.map((tender, index) => {
+                      const limit = refundLimitForRow(index);
+                      return (
+                        <div key={`refund-tender-${index}`} className="p-space-md rounded-xl bg-surface-container-low flex flex-col gap-space-xs">
+                          <div className="flex items-center justify-between gap-space-sm">
+                            <span className="font-label-sm text-label-sm uppercase font-semibold text-on-surface-variant">
+                              Refund tender {index + 1} · max {formatCurrency(limit)}
+                            </span>
+                            {refundTenders.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => removeRefundTender(index)}
+                                disabled={refundSaving}
+                                className="text-error bg-transparent font-label-sm text-label-sm"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                            <label className="font-label-sm text-label-sm text-on-surface-variant">
+                              Refund mode
+                              <select
+                                aria-label={`Refund tender ${index + 1} mode`}
+                                value={tender.method}
+                                onChange={(event) => updateRefundTender(index, "method", event.target.value)}
+                                disabled={refundSaving}
+                                className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                              >
+                                {refundMethodOptions.map((option) => (
+                                  <option key={option.method} value={option.method}>
+                                    {option.label} · {formatCurrency(option.cap)} available
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="font-label-sm text-label-sm text-on-surface-variant">
+                              Original payment
+                              <select
+                                aria-label={`Refund tender ${index + 1} original payment`}
+                                value={tender.payment}
+                                onChange={(event) => updateRefundTender(index, "payment", event.target.value)}
+                                disabled={refundSaving}
+                                className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                              >
+                                <option value="">Not linked</option>
+                                {originalPayments
+                                  .filter((payment) => payment.method === tender.method)
+                                  .map((payment) => (
+                                    <option key={payment.id} value={payment.id}>
+                                      #{payment.id} · {formatCurrency(payment.amount)}
+                                    </option>
+                                  ))}
+                              </select>
+                            </label>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                            <label className="font-label-sm text-label-sm text-on-surface-variant">
+                              Amount
+                              <input
+                                aria-label={`Refund tender ${index + 1} amount`}
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                inputMode="decimal"
+                                value={tender.amount}
+                                onChange={(event) => updateRefundTender(index, "amount", event.target.value)}
+                                disabled={refundSaving}
+                                className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                              />
+                            </label>
+                            {tender.method !== "cash" && (
+                              <label className="font-label-sm text-label-sm text-on-surface-variant">
+                                Refund reference · required
+                                <input
+                                  aria-label={`Refund tender ${index + 1} reference`}
+                                  value={tender.reference}
+                                  onChange={(event) => updateRefundTender(index, "reference", event.target.value)}
+                                  disabled={refundSaving}
+                                  maxLength={120}
+                                  placeholder="UPI/Card refund reference"
+                                  className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={addRefundTender}
+                      disabled={refundSaving}
+                      className="h-9 rounded-lg bg-surface-container text-on-surface font-label-md text-label-md"
+                    >
+                      + Add another original tender
+                    </button>
+                    <div className="p-space-sm rounded-lg bg-surface-container-lowest flex items-center justify-between gap-space-sm font-label-md text-label-md">
+                      <span>Refund total</span>
+                      <strong className="font-mono text-on-surface">{formatCurrency(refundTotal)}</strong>
+                    </div>
+                    {refundIssues.length > 0 &&
+                      refundTenders.some((tender) => String(tender.amount || "").trim() !== "") && (
+                      <ul role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm flex flex-col gap-0.5 mb-0 pl-5">
+                        {refundIssues.map((issue) => <li key={issue}>{issue}</li>)}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                    <label className="font-label-sm text-label-sm text-on-surface-variant">
+                      Reason
+                      <select
+                        aria-label="Refund reason"
+                        value={refundReason}
+                        onChange={(event) => {
+                          setRefundReason(event.target.value);
+                          setRefundRetryUuid("");
+                        }}
+                        disabled={refundSaving}
+                        className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                      >
+                        {REFUND_REASONS.map((reason) => (
+                          <option key={reason.value} value={reason.value}>{reason.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="font-label-sm text-label-sm text-on-surface-variant">
+                      Reference · optional
+                      <input
+                        aria-label="Refund reference"
+                        value={refundReference}
+                        onChange={(event) => {
+                          setRefundReference(event.target.value);
+                          setRefundRetryUuid("");
+                        }}
+                        disabled={refundSaving}
+                        maxLength={120}
+                        className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                      />
+                    </label>
+                  </div>
+                  <label className="font-label-sm text-label-sm text-on-surface-variant">
+                    Note · optional
+                    <textarea
+                      aria-label="Refund note"
+                      rows={2}
+                      value={refundNote}
+                      onChange={(event) => {
+                        setRefundNote(event.target.value);
+                        setRefundRetryUuid("");
+                      }}
+                      disabled={refundSaving}
+                      className="mt-1 w-full px-space-md py-2 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md resize-none"
+                    />
+                  </label>
+                  {refundDialogError && (
+                    <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                      {refundDialogError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-space-lg py-space-md bg-surface-container-low flex flex-col sm:flex-row items-center justify-between gap-space-md">
+                  <span className="font-body-sm text-body-sm text-on-surface-variant">
+                    Cancellation never posts money. This batch records the refund on today’s date.
+                  </span>
+                  <div className="flex items-center gap-space-sm">
+                    <button
+                      type="button"
+                      onClick={closeRefundDialog}
+                      disabled={refundSaving}
+                      className="h-10 px-space-md rounded-lg bg-surface-container-lowest hover:bg-surface-container text-on-surface font-label-md text-label-md shadow-sm"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={refundSaving || refundIssues.length > 0}
+                      className="h-10 px-space-lg rounded-lg bg-secondary hover:bg-on-secondary-container text-on-secondary font-label-md text-label-md font-semibold inline-flex items-center gap-1.5 shadow-sm"
+                    >
+                      <span className="material-symbols-outlined text-[18px]">payback</span>
+                      {refundSaving ? "Recording…" : `Record ${formatCurrency(refundTotal)} refund`}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {cancelOpen && invoice && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-space-md bg-inverse-surface/40 backdrop-blur-md">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="cancel-dialog-title"
+              className="w-full max-w-[620px] max-h-[92vh] flex flex-col bg-surface-container-lowest rounded-xl shadow-2xl overflow-hidden"
+            >
+              <form onSubmit={submitCancel} className="flex flex-col min-h-0">
+                <div className="px-space-lg py-space-md bg-surface-container-low flex items-start justify-between gap-space-md">
+                  <div className="flex items-start gap-space-md">
+                    <div className="w-10 h-10 rounded-xl bg-error-container text-error flex items-center justify-center shrink-0 shadow-sm mt-0.5">
+                      <span className="material-symbols-outlined text-[22px]">cancel</span>
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center gap-space-sm flex-wrap">
+                        <h2
+                          id="cancel-dialog-title"
+                          className="font-headline-md text-headline-md text-on-surface font-semibold tracking-tight mb-0"
+                        >
+                          Cancel invoice · {invoice.invoice_number}
+                        </h2>
+                        <span className="font-label-sm text-label-sm uppercase font-semibold px-2 py-0.5 rounded-full bg-error-container text-on-error-container">
+                          Stock reversal only
+                        </span>
+                      </div>
+                      <p className="font-body-sm text-body-sm text-on-surface-variant max-w-xl mb-0">
+                        Cancellation reverses eligible stock and closes balance
+                        collection. No money is returned here.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close cancellation dialog"
+                    onClick={closeCancelDialog}
+                    disabled={cancelSaving}
+                    className="w-8 h-8 rounded-lg bg-surface hover:bg-surface-container-high text-on-surface flex items-center justify-center shrink-0"
+                  >
+                    <span className="material-symbols-outlined text-[20px]">close</span>
+                  </button>
+                </div>
+
+                <div className="px-space-lg py-space-md flex flex-col gap-space-md overflow-y-auto">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-space-sm">
+                    <div className="p-space-sm rounded-xl bg-surface-container-low flex flex-col">
+                      <span className="font-label-sm text-label-sm uppercase font-semibold text-on-surface-variant">Invoice total</span>
+                      <strong className="font-numeric-stat text-body-lg text-on-surface">{formatCurrency(invoice.total)}</strong>
+                    </div>
+                    <div className="p-space-sm rounded-xl bg-secondary-fixed/60 flex flex-col">
+                      <span className="font-label-sm text-label-sm uppercase font-semibold text-on-secondary-fixed">Paid</span>
+                      <strong className="font-numeric-stat text-body-lg text-on-secondary-fixed">{formatCurrency(invoice.paid)}</strong>
+                    </div>
+                    <div className="p-space-sm rounded-xl bg-error-container/60 flex flex-col">
+                      <span className="font-label-sm text-label-sm uppercase font-semibold text-on-error-container">Refund expected</span>
+                      <strong className="font-numeric-stat text-body-lg text-on-error-container">{formatCurrency(remainingRefundable)}</strong>
+                    </div>
+                  </div>
+                  <div className="p-space-md rounded-xl bg-error-container/70 flex items-start gap-space-sm">
+                    <span className="material-symbols-outlined text-error text-[20px]">error_outline</span>
+                    <div className="flex flex-col">
+                      <span className="font-label-sm text-label-sm font-bold uppercase text-on-error-container">
+                        Money will remain refund pending
+                      </span>
+                      <span className="font-body-sm text-body-sm text-on-error-container">
+                        Use Issue Refund after cancellation to return {formatCurrency(remainingRefundable)} to the original tender modes.
+                      </span>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-space-xs">
+                    <label className="font-label-sm text-label-sm text-on-surface-variant">
+                      Reason
+                      <select
+                        aria-label="Cancellation reason"
+                        value={cancelReason}
+                        onChange={(event) => {
+                          setCancelReason(event.target.value);
+                          setCancelRetryUuid("");
+                        }}
+                        disabled={cancelSaving}
+                        className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                      >
+                        {CANCELLATION_REASONS.map((reason) => (
+                          <option key={reason.value} value={reason.value}>{reason.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="font-label-sm text-label-sm text-on-surface-variant">
+                      Reference · optional
+                      <input
+                        aria-label="Cancellation reference"
+                        value={cancelReference}
+                        onChange={(event) => {
+                          setCancelReference(event.target.value);
+                          setCancelRetryUuid("");
+                        }}
+                        disabled={cancelSaving}
+                        maxLength={120}
+                        className="mt-1 h-10 w-full px-space-md rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md"
+                      />
+                    </label>
+                  </div>
+                  <label className="font-label-sm text-label-sm text-on-surface-variant">
+                    Note · optional
+                    <textarea
+                      aria-label="Cancellation note"
+                      rows={2}
+                      value={cancelNote}
+                      onChange={(event) => {
+                        setCancelNote(event.target.value);
+                        setCancelRetryUuid("");
+                      }}
+                      disabled={cancelSaving}
+                      className="mt-1 w-full px-space-md py-2 rounded-lg bg-surface-container-lowest text-on-surface font-body-md text-body-md resize-none"
+                    />
+                  </label>
+                  {cancelDialogError && (
+                    <div role="alert" className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                      {cancelDialogError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-space-lg py-space-md bg-surface-container-low flex flex-col sm:flex-row items-center justify-between gap-space-md">
+                  <span className="font-body-sm text-body-sm text-on-surface-variant">
+                    Refund pending is a record of money owed to the customer, not a receivable.
+                  </span>
+                  <div className="flex items-center gap-space-sm">
+                    <button
+                      type="button"
+                      onClick={closeCancelDialog}
+                      disabled={cancelSaving}
+                      className="h-10 px-space-md rounded-lg bg-surface-container-lowest hover:bg-surface-container text-on-surface font-label-md text-label-md shadow-sm"
+                    >
+                      Keep invoice
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={cancelSaving}
+                      className="h-10 px-space-lg rounded-lg bg-error hover:bg-on-error text-on-error font-label-md text-label-md font-semibold inline-flex items-center gap-1.5 shadow-sm"
+                    >
+                      <span className="material-symbols-outlined text-[18px]">cancel</span>
+                      {cancelSaving ? "Cancelling…" : "Cancel invoice"}
+                    </button>
+                  </div>
+                </div>
+              </form>
             </div>
           </div>
         )}

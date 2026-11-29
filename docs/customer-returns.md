@@ -2,7 +2,11 @@
 
 This slice records one customer return against one exact line of a finalized
 POS invoice. It does **not** issue refunds, exchanges, or credit notes. The
-original invoice totals and payment records are never changed.
+original invoice totals and payment records are never changed. Invoice
+cancellation never auto-refunds money: it reuses this stock-return ledger for
+restock and links the generated return rows to the cancellation entry. Money is
+returned later through a separately authorized refund batch (see
+`docs/refunds-cancellations.md`).
 
 ## Endpoints
 
@@ -87,6 +91,18 @@ is `404`.
 - Returns are recorded by the exact product and variant snapshotted on the
   invoice line.
 
+## Cancellation-linked stock restock
+
+Invoice cancellation posts stock through `create_customer_return`, so the same
+quantity checks, stock locks and movement rules apply. Each generated return
+row carries a `cancellation` foreign key, and the cancellation's
+`stock_reversal_summary` records which lines were restocked and which were
+skipped. Units already returned before cancellation are not credited again;
+externally sourced lines that are not delivered and posted are recorded as
+skipped. A cancellation only restocks eligible units: it posts no refund, and
+ordinary customer-return requests against a cancelled invoice are rejected with
+`400`. Later refunds are separate batches linked to the cancellation.
+
 ## Posting behavior
 
 The return record and any stock movement are committed in one database
@@ -114,13 +130,16 @@ cumulative sum, concurrent requests cannot both spend the same remaining units.
 
 ## Verification
 
-- `python backend\manage.py check` — passed with `DB_ENGINE=sqlite`.
-- `python backend\manage.py makemigrations core` — generated
-  `backend/core/migrations/0014_alter_stockmovement_entry_type_customerreturn.py`.
-- `python backend\manage.py test core -v 1` — failed under the default
-  PostgreSQL test database with `permission denied to create database`. Rerun as
-  `$env:DB_ENGINE="sqlite"; python backend\manage.py test core -v 1` — 116 tests
-  passed.
+- `$env:DB_ENGINE="sqlite"; python backend\manage.py check` — no issues.
+- `python backend\manage.py makemigrations core` originally generated
+  `backend/core/migrations/0014_alter_stockmovement_entry_type_customerreturn.py`;
+  the cancellation/refund schema is in `0019_refunds_cancellations.py`. The
+  current `$env:DB_ENGINE="sqlite"; python backend\manage.py makemigrations core --check --dry-run`
+  reports no changes.
+- `$env:DB_ENGINE="sqlite"; python backend\manage.py test core -v 1` — 173 tests
+  passed. The default PostgreSQL test database cannot be created in this
+  environment (`permission denied to create database`), so SQLite is used for
+  the local suite.
 - Isolated PostgreSQL QA used database `optico_qa_concurrency`, schema
   `customer_returns_qa_20261128_05`, and the scripts in
   `C:\Users\LENOVO\AppData\Local\Temp\opencode\optico-qa\customer-returns-qa`.
@@ -135,6 +154,12 @@ cumulative sum, concurrent requests cannot both spend the same remaining units.
   - permissions: cross-branch manager `403`, staff `403`, manager branch
     override `403`, Super Admin wrong branch `400`, confirmed branch `201`,
     cross-branch detail `404`.
+- Refunds/cancellations QA on schema `refunds_cancellations_qa_20261129_05`
+  additionally confirmed that cancellation restocks through this ledger without
+  posting a refund: cancellation replay returned `201/200/409` with one
+  cancellation and no extra restock; an ordinary return before cancellation
+  moved stock `4 -> 5` without double crediting; an external line was skipped;
+  and an ordinary return after cancellation returned `400`.
 - `npm run build` in `frontend` — passed; Vite emitted the standard advisory
   that the main JS chunk is larger than 500 kB.
 

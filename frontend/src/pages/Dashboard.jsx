@@ -340,8 +340,7 @@ export default function DashboardPage() {
                   />
                 )}
                 <footer className="dash-panel-footer">
-                  Refunds are reported as {money(totals.refunded_amount)}; the current POS ledger
-                  has no financial refund account.
+                  Net collections deduct recorded refunds on the refund date, not the original payment date.
                 </footer>
               </article>
 

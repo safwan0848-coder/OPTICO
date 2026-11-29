@@ -11,6 +11,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from .branch_access import (
     resolve_branch_filter,
+    resolve_invoice_branch_for_write,
     resolve_stock_branch_for_write,
     stock_queryset_for,
 )
@@ -21,6 +22,7 @@ from .models import (
     Customer,
     CustomerReturn,
     ENTRY_TYPE_CHOICES,
+    InvoiceCancellation,
     ORDER_DELIVERED,
     ORDER_RECEIVED,
     ORDER_STATUS_CHOICES,
@@ -31,6 +33,8 @@ from .models import (
     Product,
     ProductVariant,
     PosInvoice,
+    PosRefund,
+    PosRefundBatch,
     StockMovement,
     StockTransfer,
     Supplier,
@@ -40,6 +44,7 @@ from .models import (
 )
 from .permissions import (
     CanManageCustomers,
+    CanManageInvoiceReversals,
     CanManageTransfers,
     CanPostStockEntry,
     CanReadPrescriptions,
@@ -67,6 +72,8 @@ from .serializers import (
     PosQuoteSerializer,
     PosFinalizeSerializer,
     PosBalanceCollectionSerializer,
+    PosInvoiceCancelSerializer,
+    PosRefundCreateSerializer,
     StockTransferActionSerializer,
     StockTransferCreateSerializer,
     StockTransferSerializer,
@@ -88,6 +95,13 @@ from .serializers import (
 )
 from .excel_import_service import build_template
 from .order_service import deliver_order, transition_order
+from .refund_service import (
+    cancel_invoice,
+    post_refund,
+    refund_pending_payload,
+    serialize_cancellation,
+    serialize_refund_batch,
+)
 from .return_service import create_customer_return
 from .transfer_service import (
     approve_transfer,
@@ -637,6 +651,126 @@ class PosInvoicePaymentView(APIView):
         )
         return Response(
             invoice_payload(invoice, replayed=replayed),
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+def _invoice_for_reversal(invoice_id):
+    return (
+        PosInvoice.objects.select_related(
+            "branch", "customer", "sales_executive", "operator"
+        )
+        .prefetch_related(
+            "lines__order_line__order",
+            "lines__customer_returns",
+            "payments",
+            "refund_batches__refunds",
+        )
+        .filter(pk=invoice_id)
+        .first()
+    )
+
+
+def _require_invoice(invoice_id):
+    invoice = _invoice_for_reversal(invoice_id)
+    if invoice is None:
+        raise NotFound("Invoice not found.")
+    return invoice
+
+
+class PosInvoiceRefundView(APIView):
+    """Post or inspect auditable money refunds against one invoice."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanManageInvoiceReversals()]
+        return [IsAuthenticated()]
+
+    def get(self, request, pk):
+        invoice = _require_invoice(pk)
+        resolve_invoice_branch_for_write(
+            request.user, invoice, request.query_params.get("branch")
+        )
+        batches = (
+            PosRefundBatch.objects.filter(invoice=invoice)
+            .select_related("cancellation")
+            .prefetch_related("refunds")
+            .order_by("-refunded_at", "-id")
+        )
+        serialized = [serialize_refund_batch(batch) for batch in batches]
+        return Response(
+            {
+                "invoice": invoice.pk,
+                "refunds": serialized,
+                "refunded_amount": str(
+                    sum((Decimal(row["amount"]) for row in serialized), Decimal("0.00"))
+                ),
+                **refund_pending_payload(invoice),
+            }
+        )
+
+    def post(self, request, pk):
+        invoice = _require_invoice(pk)
+        serializer = PosRefundCreateSerializer(
+            data=request.data, context={"request": request, "invoice": invoice}
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        invoice, batch, replayed = post_refund(
+            pk, data["branch"], data, request.user
+        )
+        invoice = _require_invoice(invoice.pk)
+        response = invoice_payload(invoice, replayed=replayed)
+        response["refund"] = serialize_refund_batch(batch)
+        return Response(
+            response,
+            status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
+        )
+
+
+class PosInvoiceCancelView(APIView):
+    """Inspect or post an authoritative invoice cancellation/reversal."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanManageInvoiceReversals()]
+        return [IsAuthenticated()]
+
+    def get(self, request, pk):
+        invoice = _require_invoice(pk)
+        resolve_invoice_branch_for_write(
+            request.user, invoice, request.query_params.get("branch")
+        )
+        cancellation = (
+            serialize_cancellation(invoice.cancellation)
+            if hasattr(invoice, "cancellation")
+            else None
+        )
+        return Response(
+            {
+                "invoice": invoice.pk,
+                "status": invoice.status,
+                "is_cancelled": invoice.status == PosInvoice.STATUS_CANCELLED,
+                "cancellation": cancellation,
+                **refund_pending_payload(invoice),
+            }
+        )
+
+    def post(self, request, pk):
+        invoice = _require_invoice(pk)
+        serializer = PosInvoiceCancelSerializer(
+            data=request.data, context={"request": request, "invoice": invoice}
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        invoice, cancellation, replayed = cancel_invoice(
+            pk, data["branch"], data, request.user
+        )
+        invoice = _require_invoice(invoice.pk)
+        response = invoice_payload(invoice, replayed=replayed)
+        response["cancellation_record"] = serialize_cancellation(cancellation)
+        return Response(
+            response,
             status=status.HTTP_200_OK if replayed else status.HTTP_201_CREATED,
         )
 

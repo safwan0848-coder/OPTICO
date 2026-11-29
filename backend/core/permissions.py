@@ -28,6 +28,22 @@ class CanPostStockEntry(BasePermission):
         return user.role == ROLE_MANAGER and bool(user.branch_id)
 
 
+class CanManageInvoiceReversals(BasePermission):
+    """Managers and Super Admin may post refunds or invoice cancellations."""
+
+    message = (
+        "Only Shop Managers and Super Admin accounts can reverse an invoice."
+    )
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.can_view_all_branches:
+            return True
+        return user.role == ROLE_MANAGER and bool(user.branch_id)
+
+
 class CanManageTransfers(BasePermission):
     """Action-aware transfer permissions from MVP v4.
 

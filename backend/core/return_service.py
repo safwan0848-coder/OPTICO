@@ -19,6 +19,7 @@ from .models import (
     RETURN_CONDITION_RESELLABLE,
     BranchStock,
     CustomerReturn,
+    PosInvoice,
     PosInvoiceLine,
     StockMovement,
 )
@@ -79,9 +80,22 @@ def line_return_state(invoice_line):
 
 
 def return_fingerprint(
-    invoice, invoice_line, branch, actor, quantity, reason, condition, reference, note
+    invoice,
+    invoice_line,
+    branch,
+    actor,
+    quantity,
+    reason,
+    condition,
+    reference,
+    note,
+    cancellation=None,
 ):
-    """Build a stable replay fingerprint for one return request."""
+    """Build a stable replay fingerprint for one return request.
+
+    The cancellation key is included only for cancellation-generated restocks,
+    so fingerprints recorded before invoice cancellations remain replayable.
+    """
     normalized = {
         "invoice_id": invoice.pk,
         "invoice_line_id": invoice_line.pk,
@@ -93,6 +107,8 @@ def return_fingerprint(
         "reference": (reference or "").strip(),
         "note": (note or "").strip(),
     }
+    if cancellation is not None:
+        normalized["cancellation_id"] = cancellation.pk
     return hashlib.sha256(
         json.dumps(normalized, separators=(",", ":"), sort_keys=True).encode()
     ).hexdigest()
@@ -109,6 +125,7 @@ def _record_fingerprint(record):
         record.condition,
         record.reference,
         record.note,
+        record.cancellation,
     )
 
 
@@ -158,13 +175,15 @@ def _post_resellable_movement(invoice, invoice_line, quantity, reason, note, act
     )
 
 
-def create_customer_return(invoice, validated_data, actor):
+def create_customer_return(invoice, validated_data, actor, cancellation=None):
     """Atomically record one return and, when resellable, restore branch stock.
 
     The invoice line is locked before the cumulative quantity is checked, so
     concurrent requests cannot both pass validation against the same remaining
     units. A replayed retry UUID returns the original record without posting a
-    second return or movement.
+    second return or movement. Cancellation-generated restocks pass their
+    cancellation entry explicitly; ordinary returns are blocked once the
+    invoice has been cancelled.
     """
     key = str(validated_data["retry_uuid"])
     quantity = validated_data["quantity"]
@@ -182,9 +201,21 @@ def create_customer_return(invoice, validated_data, actor):
         condition,
         reference,
         note,
+        cancellation,
     )
 
     with transaction.atomic():
+        locked_invoice = PosInvoice.objects.select_for_update().filter(
+            pk=invoice.pk
+        ).first()
+        if locked_invoice is None:
+            raise ValidationError({"invoice": "Invoice not found."})
+        if locked_invoice.status == PosInvoice.STATUS_CANCELLED and cancellation is None:
+            raise ValidationError(
+                {"invoice": "A cancelled invoice cannot accept a new stock return."}
+            )
+        invoice = locked_invoice
+
         existing = CustomerReturn.objects.select_for_update().filter(
             retry_uuid=key
         ).first()
@@ -247,6 +278,7 @@ def create_customer_return(invoice, validated_data, actor):
                         reference=reference,
                         note=note,
                         stock_movement=movement,
+                        cancellation=cancellation,
                         retry_uuid=key,
                         request_fingerprint=expected,
                     )

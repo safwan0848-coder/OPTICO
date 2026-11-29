@@ -33,6 +33,11 @@ from .excel_import_service import (
 from .models import (
     ADJUSTMENT_REASON_CHOICES,
     ALLOWED_ORDER_TRANSITIONS,
+    CANCELLATION_REASON_CHOICES,
+    REFUND_METHOD_CHOICES,
+    REFUND_METHOD_SPLIT,
+    REFUND_REASON_CHOICES,
+    REFUND_REASON_INVOICE_CANCELLATION,
     RETURN_CONDITION_CHOICES,
     RETURN_REASON_CHOICES,
     Branch,
@@ -56,6 +61,7 @@ from .models import (
     STOCK_ENTRY_TYPE_CHOICES,
     TRANSFER_STATUS_CHOICES,
     CustomerReturn,
+    InvoiceCancellation,
     Order,
     OrderLine,
     OrderStatusEvent,
@@ -63,6 +69,8 @@ from .models import (
     PosInvoice,
     PosInvoiceLine,
     PosPayment,
+    PosRefund,
+    PosRefundBatch,
     Prescription,
     Product,
     ProductImage,
@@ -88,6 +96,12 @@ from .pos_rules import (
     finalization_ready,
     missing_pos_rules,
     pos_rules,
+)
+from .refund_service import (
+    remaining_refundable,
+    remaining_refundable_by_method,
+    serialize_cancellation,
+    serialize_refund_batch,
 )
 from .return_service import line_return_state
 from .vendor_purchase_service import (
@@ -2117,6 +2131,10 @@ class CustomerReturnWriteSerializer(serializers.Serializer):
         invoice = self.context.get("invoice")
         if request is None or invoice is None:
             raise serializers.ValidationError("Invoice request context is required.")
+        if invoice.status == PosInvoice.STATUS_CANCELLED:
+            raise serializers.ValidationError(
+                {"invoice": "A cancelled invoice cannot accept a new stock return."}
+            )
 
         invoice_line = attrs["line"]
         if invoice_line.invoice_id != invoice.pk:
@@ -2611,6 +2629,217 @@ class PosBalanceCollectionSerializer(serializers.Serializer):
             request.user, attrs.get("branch")
         )
         return attrs
+
+
+class PosRefundTenderSerializer(serializers.Serializer):
+    """One explicit refund tender against an original payment tender mode."""
+
+    payment = serializers.PrimaryKeyRelatedField(
+        queryset=PosPayment.objects.all(), required=False, allow_null=True
+    )
+    method = serializers.ChoiceField(
+        choices=[
+            choice
+            for choice in REFUND_METHOD_CHOICES
+            if choice[0] != REFUND_METHOD_SPLIT
+        ]
+    )
+    amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=Decimal("0.01")
+    )
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+
+
+class PosRefundCreateSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    tenders = PosRefundTenderSerializer(many=True)
+    reason = serializers.ChoiceField(
+        choices=REFUND_REASON_CHOICES, default=REFUND_REASON_CHOICES[0][0]
+    )
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    retry_uuid = serializers.UUIDField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        invoice = self.context.get("invoice")
+        if request is None or invoice is None:
+            raise serializers.ValidationError("Invoice request context is required.")
+        if not attrs["tenders"]:
+            raise serializers.ValidationError(
+                {"tenders": "Provide at least one refund tender."}
+            )
+
+        branch = resolve_invoice_branch_for_write(
+            request.user, invoice, attrs.get("branch")
+        )
+        if (
+            invoice.status == PosInvoice.STATUS_CANCELLED
+            and "reason" not in self.initial_data
+        ):
+            attrs["reason"] = REFUND_REASON_INVOICE_CANCELLATION
+
+        amount = sum((tender["amount"] for tender in attrs["tenders"]), Decimal("0.00"))
+        available = remaining_refundable(invoice)
+        if amount > available:
+            raise serializers.ValidationError(
+                {
+                    "tenders": (
+                        f"Refund cannot exceed the remaining refundable amount of "
+                        f"{available}."
+                    )
+                }
+            )
+
+        method_limits = remaining_refundable_by_method(invoice)
+        requested_by_method = {}
+        for tender in attrs["tenders"]:
+            tender["reference"] = tender.get("reference", "").strip()
+            if tender["method"] != PosPayment.METHOD_CASH and not tender["reference"]:
+                raise serializers.ValidationError(
+                    {
+                        "tenders": (
+                            f"A reference is required for {tender['method']} refunds."
+                        )
+                    }
+                )
+            payment = tender.get("payment")
+            if payment is not None and payment.invoice_id != invoice.pk:
+                raise serializers.ValidationError(
+                    {"tenders": "Select a payment from this invoice."}
+                )
+            if payment is not None and payment.method != tender["method"]:
+                raise serializers.ValidationError(
+                    {"tenders": "The selected payment does not match this refund mode."}
+                )
+            if tender["method"] not in method_limits:
+                raise serializers.ValidationError(
+                    {
+                        "tenders": (
+                            f"{tender['method']} was not one of the original payment "
+                            "tender modes."
+                        )
+                    }
+                )
+            requested_by_method[tender["method"]] = (
+                requested_by_method.get(tender["method"], Decimal("0.00"))
+                + tender["amount"]
+            )
+
+        for method, requested in requested_by_method.items():
+            if requested > method_limits[method]:
+                raise serializers.ValidationError(
+                    {
+                        "tenders": (
+                            f"Refund by {method} cannot exceed the remaining "
+                            f"{method_limits[method]} for that original tender."
+                        )
+                    }
+                )
+
+        attrs["branch"] = branch
+        attrs["reference"] = attrs.get("reference", "").strip()
+        attrs["note"] = attrs.get("note", "").strip()
+        return attrs
+
+
+class PosInvoiceCancelSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    reason = serializers.ChoiceField(
+        choices=CANCELLATION_REASON_CHOICES,
+        default=CANCELLATION_REASON_CHOICES[0][0],
+    )
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(
+        style={"base_template": "textarea.html"},
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    retry_uuid = serializers.UUIDField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        invoice = self.context.get("invoice")
+        if request is None or invoice is None:
+            raise serializers.ValidationError("Invoice request context is required.")
+        attrs["branch"] = resolve_invoice_branch_for_write(
+            request.user, invoice, attrs.get("branch")
+        )
+        attrs["reference"] = attrs.get("reference", "").strip()
+        attrs["note"] = attrs.get("note", "").strip()
+        return attrs
+
+
+class PosRefundSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PosRefund
+        fields = [
+            "id",
+            "batch",
+            "invoice",
+            "payment",
+            "method",
+            "amount",
+            "reference",
+            "refunded_at",
+        ]
+
+
+class PosRefundBatchSerializer(serializers.ModelSerializer):
+    refunds = PosRefundSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = PosRefundBatch
+        fields = [
+            "id",
+            "invoice",
+            "branch",
+            "cancellation",
+            "method",
+            "amount",
+            "reason",
+            "reference",
+            "note",
+            "original_payment_snapshot",
+            "split_tender_policy",
+            "retry_uuid",
+            "refunded_at",
+            "refunds",
+        ]
+
+
+class InvoiceCancellationSerializer(serializers.ModelSerializer):
+    refund = PosRefundBatchSerializer(read_only=True)
+
+    class Meta:
+        model = InvoiceCancellation
+        fields = [
+            "id",
+            "invoice",
+            "branch",
+            "actor",
+            "reason",
+            "reference",
+            "note",
+            "retry_uuid",
+            "cancelled_at",
+            "payment_snapshot",
+            "outstanding_at_cancellation",
+            "stock_reversal_summary",
+            "refund",
+        ]
 
 
 class PendingSourcingSerializer(serializers.ModelSerializer):

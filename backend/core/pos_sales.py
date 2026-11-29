@@ -36,6 +36,15 @@ from .pos_rules import (
     missing_pos_rules,
     pos_rules,
 )
+from .refund_service import (
+    format_money,
+    payment_breakdown_snapshot,
+    refund_pending_payload,
+    refunded_amount,
+    reversal_policy_payload,
+    serialize_cancellation,
+    serialize_refund_batch,
+)
 from .serializers import validate_pos_sale_item
 from .return_service import line_return_state
 
@@ -113,6 +122,17 @@ def invoice_payload(invoice, replayed=False):
         }
 
     lines = [serialized_line(line) for line in invoice.lines.all()]
+    total_refunded = refunded_amount(invoice)
+    pending = refund_pending_payload(invoice)
+    is_cancelled = invoice.status == PosInvoice.STATUS_CANCELLED
+    refund_batches = invoice.refund_batches.select_related(
+        "cancellation"
+    ).prefetch_related("refunds").order_by("-refunded_at")
+    cancellation = (
+        serialize_cancellation(invoice.cancellation)
+        if hasattr(invoice, "cancellation")
+        else None
+    )
     payments = [
         {
             "id": payment.pk,
@@ -153,9 +173,17 @@ def invoice_payload(invoice, replayed=False):
         "round_off": str(invoice.round_off),
         "total": str(invoice.total),
         "paid": str(invoice.paid),
-        "balance": str(invoice.total - invoice.paid),
+        "balance": "0.00" if is_cancelled else str(invoice.total - invoice.paid),
         "payments": payments,
         "payment": payments[0] if payments else None,
+        "refunded_amount": format_money(total_refunded),
+        "remaining_refundable_amount": pending["refund_pending_amount"],
+        **pending,
+        "is_cancelled": is_cancelled,
+        "cancellation": cancellation,
+        "refunds": [serialize_refund_batch(batch) for batch in refund_batches],
+        "original_payment_breakdown": payment_breakdown_snapshot(invoice),
+        **reversal_policy_payload(),
         "rules_snapshot": invoice.rules_snapshot,
         "replayed": replayed,
     }
@@ -592,6 +620,10 @@ def collect_invoice_balance(invoice_id, branch, data, actor):
             ):
                 raise PosRetryConflict()
             return invoice, True
+        if invoice.status == PosInvoice.STATUS_CANCELLED:
+            raise ValidationError(
+                {"invoice": "A cancelled invoice cannot collect further payments."}
+            )
         amount = sum((payment["amount"] for payment in payments), Decimal("0.00"))
         balance = invoice.total - invoice.paid
         if balance <= 0:

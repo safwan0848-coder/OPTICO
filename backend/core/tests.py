@@ -14,18 +14,20 @@ from django.conf import settings
 from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db.models import Sum
 from django.test import TestCase, TransactionTestCase
 from django.test.utils import override_settings
 from django.utils import timezone
 from PIL import Image
 from openpyxl import Workbook, load_workbook
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from .models import (
     Branch,
     BranchStock,
     CatalogBarcode,
+    CANCELLATION_REASON_CUSTOMER_REQUEST,
     FULFILLMENT_EXTERNAL,
     ORDER_AWAITING_SOURCING,
     ORDER_DELIVERED,
@@ -63,6 +65,13 @@ from .models import (
     ROLE_MANAGER,
     ROLE_STAFF,
     ROLE_SUPER_ADMIN,
+    REFUND_METHOD_SPLIT,
+    REFUND_REASON_CUSTOMER_REQUEST,
+    REFUND_REASON_INVOICE_CANCELLATION,
+    SPLIT_TENDER_POLICY_ORIGINAL_MODES,
+    InvoiceCancellation,
+    PosRefund,
+    PosRefundBatch,
 )
 from .barcode_service import assign_generated_barcode
 from .code128 import code128_svg, decode_svg
@@ -6177,6 +6186,232 @@ class DashboardSummaryApiTests(APITestCase):
         denied_all = self.dashboard(branch="all")
         self.assertEqual(denied_all.status_code, status.HTTP_403_FORBIDDEN)
 
+    def test_posted_refunds_reduce_net_collections_by_refund_date(self):
+        def add_refund(amount, when, method):
+            batch = PosRefundBatch.objects.create(
+                invoice=self.invoice_a,
+                branch=self.branch_a,
+                actor=self.manager_a,
+                method=method,
+                amount=Decimal(amount),
+                reason=REFUND_REASON_CUSTOMER_REQUEST,
+                reference="DASH-REFUND",
+                retry_uuid=uuid.uuid4(),
+                request_fingerprint=f"dashboard-refund-{uuid.uuid4().hex[:32]}",
+            )
+            refund = PosRefund.objects.create(
+                batch=batch,
+                invoice=self.invoice_a,
+                branch=self.branch_a,
+                method=method,
+                amount=Decimal(amount),
+                actor=self.manager_a,
+            )
+            PosRefundBatch.objects.filter(pk=batch.pk).update(refunded_at=when)
+            PosRefund.objects.filter(pk=refund.pk).update(refunded_at=when)
+
+        add_refund("500.00", self._local_datetime(self.day1, 12), PosPayment.METHOD_CASH)
+        add_refund("300.00", self._local_datetime(self.today, 11), PosPayment.METHOD_CARD)
+
+        day1 = self.dashboard(
+            preset="custom", start=self.day1.isoformat(), end=self.day1.isoformat()
+        )
+        self.assertEqual(day1.status_code, status.HTTP_200_OK, day1.data)
+        self.assertEqual(day1.data["totals"]["gross_collected_amount"], "3000.00")
+        self.assertEqual(day1.data["totals"]["refunded_amount"], "500.00")
+        self.assertEqual(day1.data["totals"]["net_collected_amount"], "2500.00")
+        self.assertEqual(day1.data["totals"]["reversals"]["refund_count"], 1)
+
+        today = self.dashboard(preset="today")
+        self.assertEqual(today.data["totals"]["gross_collected_amount"], "2000.00")
+        self.assertEqual(today.data["totals"]["refunded_amount"], "300.00")
+        self.assertEqual(today.data["totals"]["net_collected_amount"], "1700.00")
+
+        snapshot = today.data["totals"]["outstanding_snapshot"]
+        self.assertEqual(snapshot["refunded_amount"], "800.00")
+        self.assertEqual(snapshot["settled_amount"], "6200.00")
+        self.assertEqual(snapshot["net_settled_amount"], "5400.00")
+        self.assertEqual(snapshot["outstanding_amount"], "1300.00")
+
+    def test_cancelled_invoice_is_separated_from_billed_and_outstanding(self):
+        before = self.dashboard()
+        before_snapshot = before.data["totals"]["outstanding_snapshot"]
+
+        invoice = self.create_invoice(
+            branch=self.branch_a,
+            customer=self.customer_a,
+            actor=self.staff_a,
+            invoice_number=f"DASH-CANCEL-{uuid.uuid4().hex[:8]}",
+            total=Decimal("2000.00"),
+            paid=Decimal("500.00"),
+            created_at=self._local_datetime(self.day1, 14),
+            payments=[
+                ("500.00", PosPayment.METHOD_CASH, self._local_datetime(self.day1, 15)),
+            ],
+        )
+        with_invoice = self.dashboard()
+        with_snapshot = with_invoice.data["totals"]["outstanding_snapshot"]
+        self.assertEqual(
+            Decimal(with_snapshot["billed_amount"]) - Decimal(before_snapshot["billed_amount"]),
+            Decimal("2000.00"),
+        )
+        self.assertEqual(
+            Decimal(with_snapshot["outstanding_amount"])
+            - Decimal(before_snapshot["outstanding_amount"]),
+            Decimal("1500.00"),
+        )
+
+        self.client.force_authenticate(user=self.manager_a)
+        response = self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/cancel/",
+            {
+                "reason": CANCELLATION_REASON_CUSTOMER_REQUEST,
+                "reference": "DASH-CANCEL",
+                "note": "Dashboard reversal QA",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(
+            response.data["cancellation_record"]["outstanding_at_cancellation"],
+            "1500.00",
+        )
+        self.assertIsNone(response.data["cancellation_record"]["refund"])
+        self.assertEqual(
+            response.data["cancellation_record"]["refund_pending"][
+                "refund_pending_amount"
+            ],
+            "500.00",
+        )
+
+        after_snapshot = self.dashboard().data["totals"]["outstanding_snapshot"]
+        self.assertEqual(
+            Decimal(after_snapshot["billed_amount"]),
+            Decimal(with_snapshot["billed_amount"]) - Decimal("2000.00"),
+        )
+        self.assertEqual(
+            Decimal(after_snapshot["outstanding_amount"]),
+            Decimal(with_snapshot["outstanding_amount"]) - Decimal("1500.00"),
+        )
+        self.assertEqual(
+            int(after_snapshot["cancelled_invoice_count"]),
+            int(before_snapshot["cancelled_invoice_count"]) + 1,
+        )
+        self.assertGreaterEqual(
+            Decimal(after_snapshot["cancelled_billed_amount"]), Decimal("2000.00")
+        )
+
+    def test_gross_billed_reversals_and_refunds_use_their_own_dates(self):
+        def totals_for(day):
+            response = self.dashboard(
+                preset="custom", start=day.isoformat(), end=day.isoformat()
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+            return response.data["totals"]
+
+        def delta(after, before, key):
+            return Decimal(after[key]) - Decimal(before[key])
+
+        before_day1 = totals_for(self.day1)
+        before_today = totals_for(self.today)
+        before_old = totals_for(self.old_day)
+        before_snapshot = before_today["outstanding_snapshot"]
+
+        invoice = self.create_invoice(
+            branch=self.branch_a,
+            customer=self.customer_a,
+            actor=self.staff_a,
+            invoice_number=f"DASH-DATES-{uuid.uuid4().hex[:8]}",
+            total=Decimal("1000.00"),
+            paid=Decimal("1000.00"),
+            created_at=self._local_datetime(self.day1, 16),
+            payments=[
+                ("1000.00", PosPayment.METHOD_CASH, self._local_datetime(self.day1, 17)),
+            ],
+        )
+        self.client.force_authenticate(user=self.manager_a)
+        cancel = self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/cancel/",
+            {
+                "reason": CANCELLATION_REASON_CUSTOMER_REQUEST,
+                "reference": "DASH-DATES-CANCEL",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(cancel.status_code, status.HTTP_201_CREATED, cancel.data)
+        refund = self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/refunds/",
+            {
+                "tenders": [{"method": "cash", "amount": "500.00"}],
+                "reason": REFUND_REASON_INVOICE_CANCELLATION,
+                "reference": "DASH-DATES-REFUND",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(refund.status_code, status.HTTP_201_CREATED, refund.data)
+        batch = PosRefundBatch.objects.get(invoice=invoice)
+        PosRefundBatch.objects.filter(pk=batch.pk).update(
+            refunded_at=self._local_datetime(self.old_day, 12)
+        )
+        PosRefund.objects.filter(batch=batch).update(
+            refunded_at=self._local_datetime(self.old_day, 12)
+        )
+
+        after_day1 = totals_for(self.day1)
+        after_today = totals_for(self.today)
+        after_old = totals_for(self.old_day)
+        self.assertEqual(delta(after_day1, before_day1, "gross_billed_amount"), Decimal("1000.00"))
+        self.assertEqual(
+            delta(after_day1, before_day1, "cancellation_reversal_amount"), Decimal("0.00")
+        )
+        self.assertEqual(delta(after_day1, before_day1, "net_billed_amount"), Decimal("1000.00"))
+        self.assertEqual(delta(after_day1, before_day1, "refunded_amount"), Decimal("0.00"))
+        self.assertEqual(
+            delta(after_today, before_today, "cancellation_reversal_amount"),
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            delta(after_today, before_today, "net_billed_amount"), Decimal("-1000.00")
+        )
+        self.assertEqual(delta(after_today, before_today, "refunded_amount"), Decimal("0.00"))
+        self.assertEqual(delta(after_old, before_old, "refunded_amount"), Decimal("500.00"))
+        self.assertEqual(
+            delta(after_old, before_old, "net_collected_amount"), Decimal("-500.00")
+        )
+        self.assertEqual(
+            int(after_old["reversals"]["refund_count"])
+            - int(before_old["reversals"]["refund_count"]),
+            1,
+        )
+        self.assertEqual(
+            after_today["labels"]["gross_billed_amount"],
+            "Gross billed (invoice date)",
+        )
+        self.assertEqual(
+            after_today["labels"]["cancellation_reversal_amount"],
+            "Cancellation reversals (cancellation date)",
+        )
+        self.assertEqual(
+            after_today["labels"]["refunded_amount"],
+            "Recorded refunds (refund date)",
+        )
+
+        after_snapshot = after_today["outstanding_snapshot"]
+        self.assertEqual(
+            Decimal(after_snapshot["outstanding_amount"])
+            - Decimal(before_snapshot["outstanding_amount"]),
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            Decimal(after_snapshot["refund_pending_amount"])
+            - Decimal(before_snapshot["refund_pending_amount"]),
+            Decimal("500.00"),
+        )
+        self.assertIn("not a customer receivable", after_snapshot["note"])
+
     def test_permissions_and_filter_validation(self):
         self.client.force_authenticate(user=self.unassigned)
         self.assertEqual(self.dashboard().status_code, status.HTTP_403_FORBIDDEN)
@@ -6197,4 +6432,882 @@ class DashboardSummaryApiTests(APITestCase):
 
         self.client.logout()
         self.assertEqual(self.dashboard().status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class PosRefundApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="REFA", name="Refund Branch A")
+        cls.branch_b = Branch.objects.create(code="REFB", name="Refund Branch B")
+        cls.manager_a = User.objects.create_user(
+            "refund.manager.a@optico.local",
+            "Refund@12345",
+            full_name="Refund Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.staff_a = User.objects.create_user(
+            "refund.staff.a@optico.local",
+            "Refund@12345",
+            full_name="Refund Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_b = User.objects.create_user(
+            "refund.manager.b@optico.local",
+            "Refund@12345",
+            full_name="Refund Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.admin = User.objects.create_superuser(
+            "refund.admin@optico.local",
+            "Refund@12345",
+            full_name="Refund Super Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.customer = Customer.objects.create(
+            name="Refund QA Customer",
+            phone="9000000301",
+            originating_branch=cls.branch_a,
+            created_by=cls.manager_a,
+            updated_by=cls.manager_a,
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.manager_a)
+
+    def create_invoice(self, *, total="1400.00", paid="1400.00", tenders=None):
+        total = Decimal(str(total))
+        paid = Decimal(str(paid))
+        invoice = PosInvoice.objects.create(
+            invoice_number=f"REF-{uuid.uuid4().hex[:12]}",
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"refund-invoice-{uuid.uuid4().hex[:48]}",
+            branch=self.branch_a,
+            customer=self.customer,
+            sales_executive=self.manager_a,
+            operator=self.manager_a,
+            status=(
+                PosInvoice.STATUS_PAID
+                if paid == total
+                else PosInvoice.STATUS_PARTIALLY_PAID
+            ),
+            taxable_subtotal=total,
+            gst_amount=Decimal("0.00"),
+            round_off=Decimal("0.00"),
+            total=total,
+            paid=paid,
+            rules_snapshot={},
+        )
+        if tenders is None:
+            tenders = [{"method": PosPayment.METHOD_CASH, "amount": paid}]
+        batch = PosPaymentBatch.objects.create(
+            invoice=invoice,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"refund-batch-{uuid.uuid4().hex[:48]}",
+            kind=PosPaymentBatch.KIND_SALE,
+        )
+        for tender in tenders:
+            PosPayment.objects.create(
+                batch=batch,
+                invoice=invoice,
+                branch=self.branch_a,
+                method=tender["method"],
+                amount=Decimal(str(tender["amount"])),
+                reference=tender.get("reference", ""),
+                collected_by=self.manager_a,
+            )
+        return invoice
+
+    def refund_payload(self, *, amount="500.00", method="cash", **overrides):
+        payload = {
+            "tenders": [
+                {
+                    "method": method,
+                    "amount": amount,
+                    "reference": "REFUND-QA-01" if method != "cash" else "",
+                }
+            ],
+            "reason": REFUND_REASON_CUSTOMER_REQUEST,
+            "reference": "REFUND-QA-01",
+            "note": "Synthetic refund QA",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_refund(self, invoice, payload):
+        return self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/refunds/", payload, format="json"
+        )
+
+    def test_partial_then_full_refund_preserves_original_payment(self):
+        invoice = self.create_invoice()
+        first = self.post_refund(invoice, self.refund_payload(amount="500.00"))
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertEqual(first.data["refunded_amount"], "500.00")
+        self.assertEqual(first.data["remaining_refundable_amount"], "900.00")
+        self.assertEqual(
+            first.data["refund"]["original_payment_snapshot"][0]["amount"], "1400.00"
+        )
+        self.assertEqual(
+            first.data["split_tender_refund_policy"]["status"],
+            SPLIT_TENDER_POLICY_ORIGINAL_MODES,
+        )
+
+        second = self.post_refund(invoice, self.refund_payload(amount="900.00"))
+        self.assertEqual(second.status_code, status.HTTP_201_CREATED, second.data)
+        self.assertEqual(second.data["refunded_amount"], "1400.00")
+        self.assertEqual(second.data["remaining_refundable_amount"], "0.00")
+
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.paid, Decimal("1400.00"))
+        self.assertEqual(invoice.payments.count(), 1)
+        self.assertEqual(PosRefund.objects.filter(invoice=invoice).count(), 2)
+
+    def test_retry_replays_refund_and_changed_payload_conflicts(self):
+        invoice = self.create_invoice()
+        key = str(uuid.uuid4())
+        payload = self.refund_payload(amount="400.00", retry_uuid=key)
+        first = self.post_refund(invoice, payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+
+        replay = self.post_refund(invoice, dict(payload))
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 1)
+
+        conflict = self.post_refund(
+            invoice, self.refund_payload(amount="401.00", retry_uuid=key)
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 1)
+
+    def test_over_refund_is_rejected_without_posting_anything(self):
+        invoice = self.create_invoice(total="1000.00", paid="1000.00")
+        response = self.post_refund(invoice, self.refund_payload(amount="1000.01"))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertFalse(PosRefund.objects.filter(invoice=invoice).exists())
+
+    def test_explicit_split_refund_uses_only_original_tender_modes(self):
+        invoice = self.create_invoice(
+            tenders=[
+                {"method": PosPayment.METHOD_CASH, "amount": Decimal("500.00")},
+                {
+                    "method": PosPayment.METHOD_GPAY,
+                    "amount": Decimal("900.00"),
+                    "reference": "ORIG-GPAY-1",
+                },
+            ]
+        )
+        payload = self.refund_payload(
+            tenders=[
+                {"method": "cash", "amount": "200.00"},
+                {"method": "gpay", "amount": "300.00", "reference": "REF-SPLIT-GPAY"},
+            ]
+        )
+        response = self.post_refund(invoice, payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        refund = response.data["refund"]
+        self.assertEqual(refund["method"], REFUND_METHOD_SPLIT)
+        self.assertEqual(refund["split_tender_policy"], SPLIT_TENDER_POLICY_ORIGINAL_MODES)
+        self.assertEqual(len(refund["tenders"]), 2)
+        self.assertEqual(len(refund["original_payment_snapshot"]), 2)
+        self.assertTrue(all(row["payment"] is None for row in refund["tenders"]))
+
+    def test_refund_is_capped_per_original_tender_mode(self):
+        invoice = self.create_invoice(
+            total="1000.00",
+            paid="1000.00",
+            tenders=[
+                {"method": PosPayment.METHOD_CASH, "amount": Decimal("400.00")},
+                {
+                    "method": PosPayment.METHOD_GPAY,
+                    "amount": Decimal("600.00"),
+                    "reference": "ORIG-GPAY-2",
+                },
+            ],
+        )
+        response = self.post_refund(
+            invoice,
+            self.refund_payload(
+                tenders=[{"method": "cash", "amount": "400.01"}]
+            ),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertIn("cash", str(response.data["tenders"][0]))
+        self.assertEqual(PosRefund.objects.filter(invoice=invoice).count(), 0)
+
+        allowed = self.post_refund(
+            invoice,
+            self.refund_payload(
+                tenders=[
+                    {"method": "cash", "amount": "400.00"},
+                    {"method": "gpay", "amount": "600.00", "reference": "REF-GPAY-FULL"},
+                ]
+            ),
+        )
+        self.assertEqual(allowed.status_code, status.HTTP_201_CREATED, allowed.data)
+        self.assertEqual(allowed.data["refunded_amount"], "1000.00")
+        self.assertEqual(allowed.data["remaining_refundable_amount"], "0.00")
+
+    def test_refund_cannot_use_a_tender_mode_absent_from_original_payment(self):
+        invoice = self.create_invoice(
+            tenders=[{"method": PosPayment.METHOD_CASH, "amount": Decimal("1400.00")}]
+        )
+        response = self.post_refund(
+            invoice,
+            self.refund_payload(
+                tenders=[{"method": "card", "amount": "100.00", "reference": "REF-CARD"}]
+            ),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+        self.assertIn("original payment tender modes", str(response.data["tenders"][0]))
+
+    def test_roles_and_original_invoice_branch_are_enforced(self):
+        invoice = self.create_invoice()
+
+        self.client.force_authenticate(user=self.staff_a)
+        denied_staff = self.post_refund(invoice, self.refund_payload())
+        self.assertEqual(
+            denied_staff.status_code, status.HTTP_403_FORBIDDEN, denied_staff.data
+        )
+
+        self.client.force_authenticate(user=self.manager_b)
+        denied_branch = self.post_refund(invoice, self.refund_payload())
+        self.assertEqual(
+            denied_branch.status_code, status.HTTP_403_FORBIDDEN, denied_branch.data
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        wrong_branch = self.post_refund(
+            invoice, self.refund_payload(branch="REFB")
+        )
+        self.assertEqual(
+            wrong_branch.status_code, status.HTTP_400_BAD_REQUEST, wrong_branch.data
+        )
+        allowed = self.post_refund(invoice, self.refund_payload(branch="REFA"))
+        self.assertEqual(allowed.status_code, status.HTTP_201_CREATED, allowed.data)
+
+
+class PosInvoiceCancellationApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.branch_a = Branch.objects.create(code="CNLA", name="Cancellation Branch A")
+        cls.branch_b = Branch.objects.create(code="CNLB", name="Cancellation Branch B")
+        cls.product = Product.objects.create(
+            sku="CNL-SKU-01",
+            barcode="8907777777790",
+            name="Cancellation QA Frame",
+            sell_price=Decimal("500.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        cls.manager_a = User.objects.create_user(
+            "cancel.manager.a@optico.local",
+            "Cancel@12345",
+            full_name="Cancellation Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.staff_a = User.objects.create_user(
+            "cancel.staff.a@optico.local",
+            "Cancel@12345",
+            full_name="Cancellation Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.manager_b = User.objects.create_user(
+            "cancel.manager.b@optico.local",
+            "Cancel@12345",
+            full_name="Cancellation Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.admin = User.objects.create_superuser(
+            "cancel.admin@optico.local",
+            "Cancel@12345",
+            full_name="Cancellation Super Admin",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.customer = Customer.objects.create(
+            name="Cancellation QA Customer",
+            phone="9000000302",
+            originating_branch=cls.branch_a,
+            created_by=cls.manager_a,
+            updated_by=cls.manager_a,
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.manager_a)
+
+    def create_invoice(
+        self, *, quantity=1, on_hand=5, paid=None, total=None, tenders=None
+    ):
+        total = Decimal(str(total if total is not None else 500 * quantity))
+        paid = Decimal(str(paid if paid is not None else total))
+        invoice = PosInvoice.objects.create(
+            invoice_number=f"CNL-{uuid.uuid4().hex[:12]}",
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"cancel-invoice-{uuid.uuid4().hex[:44]}",
+            branch=self.branch_a,
+            customer=self.customer,
+            sales_executive=self.manager_a,
+            operator=self.manager_a,
+            status=(
+                PosInvoice.STATUS_PAID
+                if paid == total
+                else PosInvoice.STATUS_PARTIALLY_PAID
+            ),
+            taxable_subtotal=total,
+            gst_amount=Decimal("0.00"),
+            round_off=Decimal("0.00"),
+            total=total,
+            paid=paid,
+            rules_snapshot={},
+        )
+        line = PosInvoiceLine.objects.create(
+            invoice=invoice,
+            product=self.product,
+            line_number=1,
+            product_name=self.product.name,
+            sku=self.product.sku,
+            barcode=self.product.barcode,
+            quantity=quantity,
+            unit_price=Decimal("500.00"),
+            gst_rate=Decimal("0.00"),
+            taxable_value=Decimal("500.00") * quantity,
+            gst_amount=Decimal("0.00"),
+            line_total=Decimal("500.00") * quantity,
+            price_source="product",
+        )
+        stock, _ = BranchStock.objects.get_or_create(
+            branch=self.branch_a,
+            product=self.product,
+            variant=None,
+            defaults={"quantity_on_hand": on_hand},
+        )
+        stock.quantity_on_hand = on_hand
+        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+        StockMovement.objects.create(
+            branch=self.branch_a,
+            product=self.product,
+            entry_type="sale_deduction",
+            quantity_added=0,
+            quantity_removed=quantity,
+            balance_before=on_hand + quantity,
+            balance_after=on_hand,
+            reference=invoice.invoice_number,
+            actor=self.manager_a,
+            idempotency_key=f"cancel-sale-{uuid.uuid4()}",
+        )
+        if paid > 0:
+            if tenders is None:
+                tenders = [{"method": PosPayment.METHOD_CASH, "amount": paid}]
+            batch = PosPaymentBatch.objects.create(
+                invoice=invoice,
+                retry_uuid=uuid.uuid4(),
+                request_fingerprint=f"cancel-payment-{uuid.uuid4().hex[:40]}",
+                kind=PosPaymentBatch.KIND_SALE,
+            )
+            for tender in tenders:
+                PosPayment.objects.create(
+                    batch=batch,
+                    invoice=invoice,
+                    branch=self.branch_a,
+                    method=tender["method"],
+                    amount=Decimal(str(tender["amount"])),
+                    reference=tender.get("reference", ""),
+                    collected_by=self.manager_a,
+                )
+        return invoice, line, stock
+
+    def cancel_payload(self, **overrides):
+        payload = {
+            "reason": CANCELLATION_REASON_CUSTOMER_REQUEST,
+            "reference": "CNL-QA-01",
+            "note": "Synthetic cancellation QA",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def post_cancel(self, invoice, payload):
+        return self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/cancel/", payload, format="json"
+        )
+
+    def test_unpaid_partially_paid_and_fully_paid_cancellations_are_auditable(self):
+        for paid in (Decimal("0.00"), Decimal("250.00"), Decimal("500.00")):
+            with self.subTest(paid=paid):
+                invoice, line, stock = self.create_invoice(paid=paid, total="500.00")
+                response = self.post_cancel(invoice, self.cancel_payload())
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+
+                invoice.refresh_from_db()
+                stock.refresh_from_db()
+                record = InvoiceCancellation.objects.get(invoice=invoice)
+                self.assertEqual(invoice.status, PosInvoice.STATUS_CANCELLED)
+                self.assertEqual(invoice.paid, paid)
+                self.assertEqual(
+                    Decimal(response.data["cancellation_record"]["outstanding_at_cancellation"]),
+                    Decimal("500.00") - paid,
+                )
+                self.assertEqual(record.payment_snapshot[0]["amount"] if paid else None,
+                                 str(paid) if paid else None)
+                self.assertIsNone(record.refund_batch_id)
+                self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 0)
+                pending = response.data["cancellation_record"]["refund_pending"]
+                self.assertEqual(pending["refund_pending_amount"], str(paid))
+                self.assertEqual(
+                    pending["refund_pending_label"],
+                    "Refund pending" if paid else "No refund due",
+                )
+                self.assertEqual(response.data["balance"], "0.00")
+                self.assertEqual(stock.quantity_on_hand, 6)
+                self.assertEqual(CustomerReturn.objects.filter(invoice=invoice).count(), 1)
+
+    def test_cancellation_without_refund_then_later_partial_split_refund(self):
+        invoice, line, stock = self.create_invoice(
+            total="1000.00",
+            paid="1000.00",
+            tenders=[
+                {"method": PosPayment.METHOD_CASH, "amount": Decimal("400.00")},
+                {
+                    "method": PosPayment.METHOD_GPAY,
+                    "amount": Decimal("600.00"),
+                    "reference": "ORIG-GPAY-CANCEL",
+                },
+            ],
+        )
+        cancellation_response = self.post_cancel(invoice, self.cancel_payload())
+        self.assertEqual(
+            cancellation_response.status_code, status.HTTP_201_CREATED,
+            cancellation_response.data,
+        )
+        self.assertIsNone(cancellation_response.data["cancellation_record"]["refund"])
+        self.assertEqual(
+            cancellation_response.data["cancellation_record"]["refund_pending"][
+                "refund_pending_amount"
+            ],
+            "1000.00",
+        )
+        self.assertEqual(stock.quantity_on_hand + 1, 6)
+        self.assertEqual(CustomerReturn.objects.filter(invoice=invoice).count(), 1)
+
+        retry_key = str(uuid.uuid4())
+        payload = {
+            "tenders": [
+                {"method": "cash", "amount": "150.00"},
+                {"method": "gpay", "amount": "250.00", "reference": "REF-GPAY-PARTIAL"},
+            ],
+            "reason": REFUND_REASON_INVOICE_CANCELLATION,
+            "reference": "REF-CANCEL-01",
+            "note": "Money returned after cancellation",
+            "retry_uuid": retry_key,
+        }
+        path = f"/api/pos/invoices/{invoice.pk}/refunds/"
+        first = self.client.post(path, payload, format="json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        self.assertEqual(first.data["refunded_amount"], "400.00")
+        self.assertEqual(first.data["refund_pending_amount"], "600.00")
+        self.assertEqual(first.data["refund_pending_label"], "Refund pending")
+        refund_batch = PosRefundBatch.objects.get(invoice=invoice)
+        self.assertEqual(refund_batch.cancellation_id, cancellation_response.data[
+            "cancellation_record"
+        ]["id"])
+        self.assertEqual(refund_batch.method, REFUND_METHOD_SPLIT)
+        self.assertEqual(refund_batch.actor.email, "cancel.manager.a@optico.local")
+        self.assertEqual(
+            sorted(refund_batch.refunds.values_list("method", flat=True)),
+            ["cash", "gpay"],
+        )
+
+        replay = self.client.post(path, dict(payload), format="json")
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 1)
+
+        conflict = self.client.post(
+            path,
+            {
+                **payload,
+                "tenders": [
+                    {"method": "cash", "amount": "151.00"},
+                    {
+                        "method": "gpay",
+                        "amount": "250.00",
+                        "reference": "REF-GPAY-PARTIAL",
+                    },
+                ],
+                "retry_uuid": retry_key,
+            },
+            format="json",
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 1)
+
+        over_refund = self.client.post(
+            path,
+            {
+                **payload,
+                "tenders": [
+                    {"method": "gpay", "amount": "350.01", "reference": "REF-GPAY-OVER"}
+                ],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(
+            over_refund.status_code, status.HTTP_400_BAD_REQUEST, over_refund.data
+        )
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 1)
+
+        final = self.client.post(
+            path,
+            {
+                **payload,
+                "tenders": [
+                    {"method": "cash", "amount": "250.00"},
+                    {"method": "gpay", "amount": "350.00", "reference": "REF-GPAY-FINAL"},
+                ],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(final.status_code, status.HTTP_201_CREATED, final.data)
+        self.assertEqual(final.data["refunded_amount"], "1000.00")
+        self.assertEqual(final.data["refund_pending_amount"], "0.00")
+        self.assertEqual(final.data["refund_pending_label"], "Refund complete")
+
+        invoice.refresh_from_db()
+        stock.refresh_from_db()
+        self.assertEqual(invoice.paid, Decimal("1000.00"))
+        self.assertEqual(invoice.payments.count(), 2)
+        self.assertEqual(stock.quantity_on_hand, 6)
+        self.assertEqual(CustomerReturn.objects.filter(invoice=invoice).count(), 1)
+
+    def test_cancellation_replay_conflict_and_post_cancellation_guards(self):
+        invoice, line, stock = self.create_invoice(paid="500.00")
+        key = str(uuid.uuid4())
+        payload = self.cancel_payload(retry_uuid=key)
+        first = self.post_cancel(invoice, payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+
+        replay = self.post_cancel(invoice, dict(payload))
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertTrue(replay.data["replayed"])
+        self.assertEqual(InvoiceCancellation.objects.filter(invoice=invoice).count(), 1)
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=invoice).count(), 0)
+        self.assertEqual(
+            replay.data["cancellation_record"]["refund_pending"][
+                "refund_pending_amount"
+            ],
+            "500.00",
+        )
+        self.assertEqual(stock.quantity_on_hand + 1, 6)
+
+        conflict = self.post_cancel(
+            invoice, self.cancel_payload(retry_uuid=str(uuid.uuid4()))
+        )
+        self.assertEqual(conflict.status_code, status.HTTP_409_CONFLICT, conflict.data)
+
+        blocked_return = self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/returns/",
+            {
+                "line": line.pk,
+                "quantity": 1,
+                "reason": "changed_mind",
+                "condition": "resellable",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(
+            blocked_return.status_code, status.HTTP_400_BAD_REQUEST, blocked_return.data
+        )
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_cancelled_invoice_cannot_collect_a_balance(self):
+        invoice, line, stock = self.create_invoice(paid="250.00", total="500.00")
+        response = self.post_cancel(invoice, self.cancel_payload())
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+
+        payment = self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/payments/",
+            {
+                "payments": [{"method": "cash", "amount": "250.00"}],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(
+            payment.status_code, status.HTTP_400_BAD_REQUEST, payment.data
+        )
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.paid, Decimal("250.00"))
+
+    def test_cancellation_does_not_double_restock_an_existing_return(self):
+        invoice, line, stock = self.create_invoice(quantity=2, on_hand=3, paid="1000.00")
+        returned = self.client.post(
+            f"/api/pos/invoices/{invoice.pk}/returns/",
+            {
+                "line": line.pk,
+                "quantity": 1,
+                "reason": "changed_mind",
+                "condition": "resellable",
+                "reference": "CNL-RETURN",
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            format="json",
+        )
+        self.assertEqual(returned.status_code, status.HTTP_201_CREATED, returned.data)
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 4)
+
+        response = self.post_cancel(invoice, self.cancel_payload())
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 5)
+
+        summary = response.data["cancellation_record"]["stock_reversal_summary"]
+        self.assertEqual(summary[0]["quantity_restocked"], 1)
+        self.assertEqual(summary[0]["already_returned_quantity"], 1)
+        cancellation = InvoiceCancellation.objects.get(invoice=invoice)
+        self.assertEqual(cancellation.stock_reversals.count(), 1)
+        self.assertEqual(
+            CustomerReturn.objects.filter(invoice=invoice, cancellation=cancellation).count(),
+            1,
+        )
+
+    def test_undelivered_external_line_is_skipped_during_restock(self):
+        invoice, line, stock = self.create_invoice(paid="500.00")
+        order = Order.objects.create(
+            branch=self.branch_a,
+            invoice=invoice,
+            customer=self.customer,
+            sales_executive=self.manager_a,
+            created_by=self.manager_a,
+            status=ORDER_AWAITING_SOURCING,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"cancel-order-{uuid.uuid4().hex[:41]}",
+        )
+        OrderLine.objects.create(
+            order=order,
+            invoice_line=line,
+            line_number=1,
+            product=line.product,
+            quantity=line.quantity,
+            fulfillment=FULFILLMENT_EXTERNAL,
+            sourced_stock_posted=False,
+        )
+
+        response = self.post_cancel(invoice, self.cancel_payload())
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        summary = response.data["cancellation_record"]["stock_reversal_summary"]
+        self.assertEqual(summary[0]["status"], "skipped")
+        self.assertEqual(summary[0]["quantity_restocked"], 0)
+        self.assertEqual(CustomerReturn.objects.filter(invoice=invoice).count(), 0)
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantity_on_hand, 5)
+
+    def test_roles_and_original_invoice_branch_are_enforced(self):
+        invoice, line, stock = self.create_invoice(paid="500.00")
+
+        self.client.force_authenticate(user=self.staff_a)
+        denied_staff = self.post_cancel(invoice, self.cancel_payload())
+        self.assertEqual(
+            denied_staff.status_code, status.HTTP_403_FORBIDDEN, denied_staff.data
+        )
+
+        self.client.force_authenticate(user=self.manager_b)
+        denied_branch = self.post_cancel(invoice, self.cancel_payload())
+        self.assertEqual(
+            denied_branch.status_code, status.HTTP_403_FORBIDDEN, denied_branch.data
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        wrong_branch = self.post_cancel(invoice, self.cancel_payload(branch="CNLB"))
+        self.assertEqual(
+            wrong_branch.status_code, status.HTTP_400_BAD_REQUEST, wrong_branch.data
+        )
+        allowed = self.post_cancel(invoice, self.cancel_payload(branch="CNLA"))
+        self.assertEqual(allowed.status_code, status.HTTP_201_CREATED, allowed.data)
+
+
+class ReversalConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.branch = Branch.objects.create(code="RVC", name="Reversal Concurrency")
+        self.manager = User.objects.create_user(
+            "reversal.concurrent@optico.local",
+            "Concurrency@12345",
+            full_name="Reversal Concurrency Manager",
+            role=ROLE_MANAGER,
+            branch=self.branch,
+        )
+        self.customer = Customer.objects.create(
+            name="Reversal Concurrency Customer",
+            phone="9000000303",
+            originating_branch=self.branch,
+            created_by=self.manager,
+            updated_by=self.manager,
+        )
+        self.product = Product.objects.create(
+            sku="RVC-SKU-01",
+            name="Reversal Concurrency Item",
+            sell_price=Decimal("1000.00"),
+            gst_rate=Decimal("0.00"),
+        )
+        self.invoice = PosInvoice.objects.create(
+            invoice_number=f"RVC-{uuid.uuid4().hex[:10]}",
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"rvc-invoice-{uuid.uuid4().hex[:44]}",
+            branch=self.branch,
+            customer=self.customer,
+            sales_executive=self.manager,
+            operator=self.manager,
+            status=PosInvoice.STATUS_PAID,
+            taxable_subtotal=Decimal("1000.00"),
+            gst_amount=Decimal("0.00"),
+            round_off=Decimal("0.00"),
+            total=Decimal("1000.00"),
+            paid=Decimal("1000.00"),
+            rules_snapshot={},
+        )
+        PosInvoiceLine.objects.create(
+            invoice=self.invoice,
+            product=self.product,
+            line_number=1,
+            product_name=self.product.name,
+            sku=self.product.sku,
+            quantity=1,
+            unit_price=Decimal("1000.00"),
+            gst_rate=Decimal("0.00"),
+            taxable_value=Decimal("1000.00"),
+            gst_amount=Decimal("0.00"),
+            line_total=Decimal("1000.00"),
+            price_source="product",
+        )
+        BranchStock.objects.create(
+            branch=self.branch, product=self.product, quantity_on_hand=5
+        )
+        batch = PosPaymentBatch.objects.create(
+            invoice=self.invoice,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"rvc-payment-{uuid.uuid4().hex[:42]}",
+            kind=PosPaymentBatch.KIND_SALE,
+        )
+        PosPayment.objects.create(
+            batch=batch,
+            invoice=self.invoice,
+            branch=self.branch,
+            method=PosPayment.METHOD_CASH,
+            amount=Decimal("1000.00"),
+            collected_by=self.manager,
+        )
+
+    def _run_concurrent(self, path, payloads):
+        barrier = threading.Barrier(len(payloads))
+        results = [None] * len(payloads)
+        errors = []
+
+        def worker(index):
+            connection.close()
+            try:
+                barrier.wait(timeout=20)
+                for attempt in range(30):
+                    try:
+                        client = APIClient()
+                        client.force_authenticate(user=self.manager)
+                        response = client.post(
+                            path, payloads[index], format="json"
+                        )
+                        results[index] = response.status_code
+                        return
+                    except OperationalError as exc:
+                        if "locked" not in str(exc).lower():
+                            raise
+                        connection.close()
+                        time.sleep(0.05)
+                raise AssertionError("SQLite write lock did not clear")
+            except Exception as exc:  # pragma: no cover - surfaced by assertions
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=worker, args=(index,))
+            for index in range(len(payloads))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        return results
+
+    def test_concurrent_refunds_cannot_exceed_remaining_refundable_amount(self):
+        path = f"/api/pos/invoices/{self.invoice.pk}/refunds/"
+        payloads = [
+            {
+                "tenders": [{"method": "cash", "amount": "600.00"}],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            {
+                "tenders": [{"method": "cash", "amount": "600.00"}],
+                "retry_uuid": str(uuid.uuid4()),
+            },
+        ]
+        results = self._run_concurrent(path, payloads)
+        self.assertTrue(
+            all(
+                code
+                in {
+                    status.HTTP_200_OK,
+                    status.HTTP_201_CREATED,
+                    status.HTTP_400_BAD_REQUEST,
+                }
+                for code in results
+            ),
+            results,
+        )
+        # SQLite serializes writers and can turn the winning response into a
+        # retry; the invariant is that only one 600.00 refund is ever posted.
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=self.invoice).count(), 1)
+        self.assertEqual(PosRefund.objects.filter(invoice=self.invoice).count(), 1)
+        self.assertEqual(
+            PosRefund.objects.filter(invoice=self.invoice).aggregate(total=Sum("amount"))["total"],
+            Decimal("600.00"),
+        )
+
+    def test_concurrent_cancellations_post_one_cancellation_and_one_restock(self):
+        path = f"/api/pos/invoices/{self.invoice.pk}/cancel/"
+        payloads = [
+            {
+                "reason": CANCELLATION_REASON_CUSTOMER_REQUEST,
+                "retry_uuid": str(uuid.uuid4()),
+            },
+            {
+                "reason": CANCELLATION_REASON_CUSTOMER_REQUEST,
+                "retry_uuid": str(uuid.uuid4()),
+            },
+        ]
+        results = self._run_concurrent(path, payloads)
+        self.assertTrue(
+            all(
+                code
+                in {
+                    status.HTTP_200_OK,
+                    status.HTTP_201_CREATED,
+                    status.HTTP_409_CONFLICT,
+                }
+                for code in results
+            ),
+            results,
+        )
+        self.assertEqual(InvoiceCancellation.objects.filter(invoice=self.invoice).count(), 1)
+        self.assertEqual(PosRefundBatch.objects.filter(invoice=self.invoice).count(), 0)
+        self.assertEqual(CustomerReturn.objects.filter(invoice=self.invoice).count(), 1)
+        stock = BranchStock.objects.get(branch=self.branch, product=self.product)
+        self.assertEqual(stock.quantity_on_hand, 6)
 

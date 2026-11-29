@@ -58,6 +58,38 @@ RETURN_CONDITION_CHOICES = [
     (RETURN_CONDITION_RESELLABLE, "Resellable"),
     (RETURN_CONDITION_NON_RESELLABLE, "Non-resellable"),
 ]
+
+REFUND_REASON_CUSTOMER_REQUEST = "customer_request"
+REFUND_REASON_INVOICE_CANCELLATION = "invoice_cancellation"
+REFUND_REASON_OTHER = "other"
+REFUND_REASON_CHOICES = [
+    (REFUND_REASON_CUSTOMER_REQUEST, "Customer request"),
+    (REFUND_REASON_INVOICE_CANCELLATION, "Invoice cancellation"),
+    (REFUND_REASON_OTHER, "Other"),
+]
+REFUND_METHOD_SPLIT = "split"
+REFUND_METHOD_CHOICES = [
+    ("cash", "Cash"),
+    ("card", "Card"),
+    ("upi", "UPI"),
+    ("gpay", "GPay"),
+    (REFUND_METHOD_SPLIT, "Split tender"),
+]
+
+CANCELLATION_REASON_CUSTOMER_REQUEST = "customer_request"
+CANCELLATION_REASON_DATA_ERROR = "data_error"
+CANCELLATION_REASON_OTHER = "other"
+CANCELLATION_REASON_CHOICES = [
+    (CANCELLATION_REASON_CUSTOMER_REQUEST, "Customer request"),
+    (CANCELLATION_REASON_DATA_ERROR, "Data entry error"),
+    (CANCELLATION_REASON_OTHER, "Other"),
+]
+
+# Refunds are posted against the original tender modes and capped per mode.
+# ``UNRESOLVED`` remains for audit rows created before that policy was fixed.
+SPLIT_TENDER_POLICY_ORIGINAL_MODES = "original_modes"
+SPLIT_TENDER_POLICY_UNRESOLVED = "unresolved"
+
 _MANUAL_ENTRY_EXCLUSIONS = {
     ENTRY_SALE,
     ENTRY_TRANSFER_OUT,
@@ -549,9 +581,11 @@ class PosInvoice(models.Model):
 
     STATUS_PARTIALLY_PAID = "partially_paid"
     STATUS_PAID = "paid"
+    STATUS_CANCELLED = "cancelled"
     STATUS_CHOICES = [
         (STATUS_PARTIALLY_PAID, "Partially Paid"),
         (STATUS_PAID, "Paid"),
+        (STATUS_CANCELLED, "Cancelled"),
     ]
 
     invoice_number = models.CharField(max_length=80, unique=True)
@@ -657,6 +691,13 @@ class CustomerReturn(models.Model):
         on_delete=models.PROTECT,
         related_name="customer_return",
     )
+    cancellation = models.ForeignKey(
+        "InvoiceCancellation",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="stock_reversals",
+    )
     retry_uuid = models.UUIDField(unique=True)
     request_fingerprint = models.CharField(max_length=64)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -728,6 +769,141 @@ class PosPaymentBatch(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
+
+
+class InvoiceCancellation(models.Model):
+    """Authoritative audit entry for reversing a finalized invoice.
+
+    The invoice's money and stock fields are not deleted or rewritten. This
+    entry records the payment and outstanding snapshots at cancellation time
+    and which line quantities were restocked through the existing
+    customer-return ledger. Money refunds are posted later as separate
+    ``PosRefundBatch`` rows that link back to this cancellation.
+    """
+
+    invoice = models.OneToOneField(
+        PosInvoice, on_delete=models.PROTECT, related_name="cancellation"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="invoice_cancellations"
+    )
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="invoice_cancellations"
+    )
+    reason = models.CharField(max_length=32, choices=CANCELLATION_REASON_CHOICES)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    payment_snapshot = models.JSONField(default=list)
+    outstanding_at_cancellation = models.DecimalField(max_digits=14, decimal_places=2)
+    stock_reversal_summary = models.JSONField(default=list)
+    # Legacy single-refund link. New partial refunds use the reverse FK
+    # ``refund_batches`` so that several posted refunds stay auditable.
+    refund_batch = models.OneToOneField(
+        "PosRefundBatch",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="cancellation_record",
+    )
+    cancelled_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-cancelled_at", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "-cancelled_at"]),
+        ]
+
+    def __str__(self):
+        return f"Cancellation {self.pk} - {self.invoice.invoice_number}"
+
+
+class PosRefundBatch(models.Model):
+    """Retry boundary and audit snapshot for one or more refund tenders."""
+
+    invoice = models.ForeignKey(
+        PosInvoice, on_delete=models.PROTECT, related_name="refund_batches"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="pos_refund_batches"
+    )
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="pos_refund_batches"
+    )
+    cancellation = models.ForeignKey(
+        InvoiceCancellation,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="refund_batches",
+    )
+    method = models.CharField(max_length=16, choices=REFUND_METHOD_CHOICES)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    reason = models.CharField(max_length=32, choices=REFUND_REASON_CHOICES)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    original_payment_snapshot = models.JSONField(default=list)
+    split_tender_policy = models.CharField(
+        max_length=16, default=SPLIT_TENDER_POLICY_ORIGINAL_MODES
+    )
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    refunded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-refunded_at", "-id"]
+        indexes = [
+            models.Index(fields=["branch", "-refunded_at"]),
+            models.Index(fields=["invoice", "-refunded_at"]),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(amount__gt=0), name="pos_refund_batch_amount_positive"
+            )
+        ]
+
+    def __str__(self):
+        return f"Refund batch {self.pk} - {self.invoice.invoice_number}"
+
+
+class PosRefund(models.Model):
+    """One posted tender refund, linked to the original payment when selected."""
+
+    batch = models.ForeignKey(
+        PosRefundBatch, on_delete=models.PROTECT, related_name="refunds"
+    )
+    invoice = models.ForeignKey(
+        PosInvoice, on_delete=models.PROTECT, related_name="refunds"
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="pos_refunds"
+    )
+    payment = models.ForeignKey(
+        PosPayment,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="refunds",
+    )
+    method = models.CharField(max_length=16, choices=REFUND_METHOD_CHOICES)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    actor = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="pos_refunds"
+    )
+    refunded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(amount__gt=0), name="pos_refund_amount_positive"
+            )
+        ]
+
+    def __str__(self):
+        return f"Refund {self.pk} - {self.invoice.invoice_number} / {self.method}"
 
 
 class Prescription(models.Model):
