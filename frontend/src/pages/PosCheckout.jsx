@@ -15,6 +15,7 @@ import {
   FULFILLMENT_IN_STOCK,
   buildQuotePayload,
   cartKey,
+  eligiblePromotionsForLine,
   formatCurrency,
   formatOrderDate,
   parseApiError,
@@ -124,6 +125,9 @@ export default function PosCheckoutPage() {
   const [selectedVariants, setSelectedVariants] = useState({});
   const [cart, setCart] = useState({});
   const [notice, setNotice] = useState("");
+  const [promotions, setPromotions] = useState([]);
+  const [promotionsLoading, setPromotionsLoading] = useState(false);
+  const [promotionError, setPromotionError] = useState("");
 
   const [customerOpen, setCustomerOpen] = useState(false);
   const [customerMode, setCustomerMode] = useState("search");
@@ -186,6 +190,34 @@ export default function PosCheckoutPage() {
     if (handleUnauthorized(err, navigate)) return;
     setter(parseApiError(err, fallback));
   }
+
+  useEffect(() => {
+    if (!branchReady) {
+      setPromotions([]);
+      setPromotionError("");
+      return undefined;
+    }
+    let active = true;
+    setPromotionsLoading(true);
+    const params = isSuperAdmin ? { branch: sellingBranchCode } : {};
+    api
+      .get("/pos/promotions/", { params })
+      .then(({ data }) => {
+        if (!active) return;
+        setPromotions(Array.isArray(data) ? data : []);
+        setPromotionError("");
+      })
+      .catch((err) => {
+        if (!active || handleUnauthorized(err, navigate)) return;
+        setPromotionError(parseApiError(err, "Eligible offers could not be loaded."));
+      })
+      .finally(() => {
+        if (active) setPromotionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [branchReady, isSuperAdmin, navigate, sellingBranchCode]);
 
   const loadCustomers = useCallback(
     async (value = "") => {
@@ -532,7 +564,7 @@ export default function PosCheckoutPage() {
       return false;
     }
 
-    const key = cartKey(product.id, item.variantId, fulfillment);
+    const key = cartKey(product.id, item.variantId, fulfillment, null);
     const alreadyInCart = cart[key]?.quantity || 0;
     if (
       fulfillment === FULFILLMENT_IN_STOCK &&
@@ -556,6 +588,7 @@ export default function PosCheckoutPage() {
         available: item.available,
         quantity: (current[key]?.quantity || 0) + quantity,
         fulfillment,
+        promotionId: null,
         prescription: null,
         lab_or_supplier: "",
         expected_date: "",
@@ -675,7 +708,12 @@ export default function PosCheckoutPage() {
       );
       return;
     }
-    const nextKey = cartKey(line.productId, line.variantId, fulfillment);
+    const nextKey = cartKey(
+      line.productId,
+      line.variantId,
+      fulfillment,
+      line.promotionId || null,
+    );
     setCart((current) => {
       const next = { ...current };
       delete next[key];
@@ -689,6 +727,29 @@ export default function PosCheckoutPage() {
       return next;
     });
     setQuoteError("");
+    invalidateQuote();
+  }
+
+  function setLinePromotion(key, rawPromotionId) {
+    if (invoice) return;
+    const line = cart[key];
+    if (!line) return;
+    const promotionId = rawPromotionId ? Number(rawPromotionId) : null;
+    const nextKey = cartKey(
+      line.productId,
+      line.variantId,
+      line.fulfillment,
+      promotionId,
+    );
+    if (nextKey === key) return;
+    setCart((current) => {
+      const existing = current[key];
+      if (!existing) return current;
+      const next = { ...current };
+      delete next[key];
+      next[nextKey] = { ...existing, promotionId };
+      return next;
+    });
     invalidateQuote();
   }
 
@@ -1597,6 +1658,73 @@ export default function PosCheckoutPage() {
                 })}
               </div>
 
+              <div className="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-space-sm">
+                <div className="flex items-center justify-between pb-space-xs">
+                  <div className="flex items-center gap-space-xs">
+                    <span className="material-symbols-outlined text-[20px] text-on-tertiary-container">
+                      local_offer
+                    </span>
+                    <h2 className="font-headline-md text-headline-md text-on-surface font-bold mb-0">
+                      Eligible offers
+                    </h2>
+                    <span className="px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-bold ml-1">
+                      {promotions.length}
+                    </span>
+                  </div>
+                </div>
+
+                {promotionsLoading && (
+                  <div className="font-body-sm text-body-sm text-on-surface-variant">
+                    Checking today’s promotions…
+                  </div>
+                )}
+                {promotionError && (
+                  <div className="p-space-sm rounded-lg bg-error-container text-on-error-container font-body-sm text-body-sm">
+                    {promotionError}
+                  </div>
+                )}
+                {!promotionsLoading && !promotionError && promotions.length === 0 && (
+                  <div className="p-space-sm rounded-lg bg-surface-container-low text-on-surface-variant font-body-sm text-body-sm">
+                    No dated promotions are active for this branch today.
+                  </div>
+                )}
+                {promotions.length > 0 && (
+                  <div className="flex flex-col gap-space-xs max-h-[180px] overflow-y-auto pr-1">
+                    {promotions.map((promotion) => (
+                      <div
+                        key={promotion.id}
+                        className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-1"
+                      >
+                        <div className="flex items-start justify-between gap-space-xs">
+                          <span className="font-label-md text-label-md text-on-surface font-semibold">
+                            {promotion.name}
+                          </span>
+                          <span className="px-space-xs py-0.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed font-label-sm text-label-sm font-bold whitespace-nowrap">
+                            {promotion.discount_percent}% off
+                          </span>
+                        </div>
+                        <span className="font-body-sm text-body-sm text-on-surface-variant">
+                          {promotion.scope === "all"
+                            ? "All branches"
+                            : `${promotion.branch?.code || "Branch"} · ${promotion.branch?.name || ""}`}
+                          {" · "}
+                          {formatOrderDate(promotion.start_date)} – {formatOrderDate(promotion.end_date)}
+                        </span>
+                        <span className="font-body-sm text-body-sm text-on-surface-variant">
+                          {promotion.items
+                            .map((item) =>
+                              item.variant_name
+                                ? `${item.name} · ${item.variant_name}`
+                                : item.name,
+                            )
+                            .join(", ")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="bg-surface-container-lowest rounded-xl p-space-md shadow-sm flex flex-col gap-space-md">
                 <div className="flex items-center justify-between pb-space-xs">
                   <div className="flex items-center gap-space-xs">
@@ -1633,9 +1761,14 @@ export default function PosCheckoutPage() {
                         line.productId,
                         line.variantId,
                         line.fulfillment,
+                        line.promotionId || null,
                       );
                       const isExternal =
                         line.fulfillment === FULFILLMENT_EXTERNAL;
+                      const lineOffers = eligiblePromotionsForLine(
+                        promotions,
+                        line,
+                      );
                       return (
                         <div
                           key={key}
@@ -1727,6 +1860,36 @@ export default function PosCheckoutPage() {
                               </span>
                             )}
                           </div>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider">
+                              Promotion · one per line
+                            </span>
+                            <select
+                              aria-label={`Promotion for ${line.name}`}
+                              value={line.promotionId || ""}
+                              onChange={(event) =>
+                                setLinePromotion(key, event.target.value)
+                              }
+                              disabled={lineOffers.length === 0}
+                              className="h-9 w-full px-space-sm rounded-lg bg-surface-container-lowest text-on-surface font-body-sm text-body-sm"
+                            >
+                              <option value="">No promotion</option>
+                              {lineOffers.map((offer) => (
+                                <option key={offer.id} value={offer.id}>
+                                  {offer.name} · {offer.discount_percent}% off
+                                </option>
+                              ))}
+                            </select>
+                            {line.promotionId &&
+                              !lineOffers.some(
+                                (offer) => offer.id === line.promotionId,
+                              ) && (
+                                <span className="font-body-sm text-body-sm text-error">
+                                  This offer is no longer eligible at the selected branch.
+                                </span>
+                              )}
+                          </label>
 
                           {isExternal && (
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-space-xs">
@@ -1939,7 +2102,7 @@ export default function PosCheckoutPage() {
                     <div className="flex flex-col gap-1">
                       {(quote.lines || []).map((line) => (
                         <div
-                          key={`${line.product}-${line.variant || "product"}-${line.fulfillment}`}
+                          key={`${line.product}-${line.variant || "product"}-${line.fulfillment}-${line.promotion || "none"}`}
                           className="p-space-sm rounded-lg bg-surface-container-low flex flex-col gap-0.5"
                         >
                           <div className="flex items-start justify-between gap-space-sm">
@@ -1956,6 +2119,24 @@ export default function PosCheckoutPage() {
                             {line.price_source} · {line.available_quantity} available at{" "}
                             {quote.branch?.code}
                           </span>
+                          {line.promotion_name && (
+                            <span className="flex flex-wrap items-center gap-space-xs">
+                              <span className="px-2 py-0.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed font-label-sm text-label-sm font-semibold">
+                                {line.promotion_name} · {line.discount_percent}% off
+                              </span>
+                              {Number(line.discount_amount || 0) > 0 && (
+                                <span className="flex items-center gap-1 font-body-sm text-body-sm text-on-tertiary-container font-medium">
+                                  <span className="material-symbols-outlined text-[14px]">
+                                    local_offer
+                                  </span>
+                                  <span className="line-through text-on-surface-variant">
+                                    {formatCurrency(line.line_subtotal)}
+                                  </span>
+                                  <span>−{formatCurrency(line.discount_amount)}</span>
+                                </span>
+                              )}
+                            </span>
+                          )}
                           {line.needs_sourcing ? (
                             <div className="flex flex-wrap items-center gap-space-xs">
                               <span className="px-2 py-0.5 rounded-full bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-semibold">
@@ -1997,6 +2178,17 @@ export default function PosCheckoutPage() {
                         {formatCurrency(quote.subtotal)}
                       </span>
                     </div>
+                    {Number(quote.discount || 0) > 0 && (
+                      <div className="flex justify-between items-center text-on-tertiary-container font-medium">
+                        <span className="flex items-center gap-1 font-body-md text-body-md">
+                          <span className="material-symbols-outlined text-[14px]">
+                            local_offer
+                          </span>
+                          Item Discount
+                        </span>
+                        <span className="font-mono">−{formatCurrency(quote.discount)}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between items-center font-body-md text-body-md text-on-surface-variant">
                       <span>GST · {quote.gst_price_basis || "price basis pending"}</span>
                       <span className="font-mono text-on-surface-variant">

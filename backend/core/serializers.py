@@ -50,6 +50,8 @@ from .models import (
     ENTRY_OPENING,
     ENTRY_RECEIVED,
     ENTRY_TYPE_CHOICES,
+    EXPENSE_CATEGORY_CHOICES,
+    EXPENSE_PAYMENT_METHOD_CHOICES,
     FULFILLMENT_CHOICES,
     FULFILLMENT_EXTERNAL,
     FULFILLMENT_IN_STOCK,
@@ -63,6 +65,7 @@ from .models import (
     STOCK_ENTRY_TYPE_CHOICES,
     TRANSFER_STATUS_CHOICES,
     CustomerReturn,
+    DailyExpense,
     InvoiceCancellation,
     Order,
     OrderLine,
@@ -77,6 +80,8 @@ from .models import (
     Product,
     ProductImage,
     ProductVariant,
+    Promotion,
+    PromotionItem,
     StockImportBatch,
     StockImportBatchRow,
     StockMovement,
@@ -95,6 +100,14 @@ from .models import (
     normalize_phone_number,
 )
 from .permissions import has_explicit_prescription_permission
+from .promotion_service import (
+    eligible_promotions,
+    expense_fingerprint,
+    promotion_eligibility_issue,
+    promotion_fingerprint,
+    resolve_promotion_scope_for_write,
+    serialize_eligible_promotion,
+)
 from .pos_rules import (
     calculate_line,
     calculate_totals,
@@ -2287,6 +2300,9 @@ class PosQuoteLineSerializer(serializers.Serializer):
     variant = serializers.PrimaryKeyRelatedField(
         queryset=ProductVariant.objects.all(), required=False, allow_null=True
     )
+    promotion = serializers.PrimaryKeyRelatedField(
+        queryset=Promotion.objects.all(), required=False, allow_null=True
+    )
     quantity = PositiveWholeNumberField(min_value=1)
     fulfillment = serializers.ChoiceField(
         choices=FULFILLMENT_CHOICES, required=False, default=FULFILLMENT_IN_STOCK
@@ -2330,6 +2346,7 @@ class PosQuoteSerializer(serializers.Serializer):
         for line in lines:
             product = line["product"]
             variant = line.get("variant")
+            promotion = line.get("promotion")
             prescription = line.get("prescription")
             fulfillment = line.get("fulfillment", FULFILLMENT_IN_STOCK)
             lab_or_supplier = (line.get("lab_or_supplier") or "").strip()
@@ -2337,6 +2354,7 @@ class PosQuoteSerializer(serializers.Serializer):
             key = (
                 product.pk,
                 variant.pk if variant is not None else None,
+                promotion.pk if promotion is not None else 0,
                 fulfillment,
                 prescription.pk if prescription is not None else None,
                 lab_or_supplier,
@@ -2346,6 +2364,7 @@ class PosQuoteSerializer(serializers.Serializer):
                 grouped[key] = {
                     "product": product,
                     "variant": variant,
+                    "promotion": promotion,
                     "quantity": 0,
                     "fulfillment": fulfillment,
                     "prescription": prescription,
@@ -2376,11 +2395,21 @@ class PosQuoteSerializer(serializers.Serializer):
             entry = grouped[key]
             product = entry["product"]
             variant = entry["variant"]
+            promotion = entry["promotion"]
             quantity = entry["quantity"]
             prescription = entry["prescription"]
             fulfillment = entry["fulfillment"]
             expected_date = entry["expected_date"]
             issues = validate_pos_sale_item(product, variant)
+            promotion_issue = None
+            if promotion is not None:
+                promotion_issue = promotion_eligibility_issue(
+                    promotion, product, variant, branch
+                )
+                if promotion_issue:
+                    issues.append(
+                        f"Promotion '{promotion.name}' is not eligible: {promotion_issue}"
+                    )
 
             available = 0
             needs_sourcing = fulfillment == FULFILLMENT_EXTERNAL
@@ -2428,6 +2457,14 @@ class PosQuoteSerializer(serializers.Serializer):
                     "variant": variant.pk if variant is not None else None,
                     "name": product.name,
                     "variant_name": variant.name if variant is not None else None,
+                    "promotion": promotion.pk if promotion is not None else None,
+                    "promotion_name": promotion.name if promotion is not None else None,
+                    "discount_percent": (
+                        str(promotion.discount_percent)
+                        if promotion is not None and not promotion_issue
+                        else "0.00"
+                    ),
+                    "promotion_issue": promotion_issue,
                     "sku": variant.sku if variant is not None else product.sku,
                     "barcode": variant.barcode if variant is not None else product.barcode,
                     "quantity": quantity,
@@ -2460,7 +2497,11 @@ class PosQuoteSerializer(serializers.Serializer):
         if rules.get("gst_price_basis") in {"inclusive", "exclusive"}:
             for line in quote_lines:
                 calculated = calculate_line(
-                    line["unit_price"], line["gst_rate"], line["quantity"], rules
+                    line["unit_price"],
+                    line["gst_rate"],
+                    line["quantity"],
+                    rules,
+                    discount_percent=line["discount_percent"],
                 )
                 if calculated is None:
                     calculated_lines = []
@@ -2470,6 +2511,14 @@ class PosQuoteSerializer(serializers.Serializer):
         totals = calculate_totals(calculated_lines, rules) if calculated_lines else None
         customer = attrs.get("customer")
         unresolved_rules = missing_pos_rules(rules)
+        discount_total = sum(
+            (Decimal(line.get("discount_amount", "0.00")) for line in quote_lines),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        eligible_offers = [
+            serialize_eligible_promotion(promotion)
+            for promotion in eligible_promotions(branch)
+        ]
 
         attrs["quote"] = {
             "type": "read_only_checkout_quote",
@@ -2481,7 +2530,8 @@ class PosQuoteSerializer(serializers.Serializer):
             "status": "blocked" if blocking_issues else "ready_for_review",
             "lines": quote_lines,
             "subtotal": str(subtotal),
-            "discount": None,
+            "discount": str(discount_total),
+            "eligible_offers": eligible_offers,
             "gst_price_basis": rules.get("gst_price_basis"),
             "taxable_subtotal": (
                 str(totals["taxable_subtotal"]) if totals is not None else None
@@ -2515,6 +2565,9 @@ class PosSaleLineSerializer(serializers.Serializer):
     product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
     variant = serializers.PrimaryKeyRelatedField(
         queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+    promotion = serializers.PrimaryKeyRelatedField(
+        queryset=Promotion.objects.all(), required=False, allow_null=True
     )
     quantity = PositiveWholeNumberField(min_value=1)
     fulfillment = serializers.ChoiceField(
@@ -2575,6 +2628,19 @@ class PosFinalizeSerializer(serializers.Serializer):
         if not attrs["lines"]:
             raise serializers.ValidationError({"lines": "Add at least one item."})
         for index, line in enumerate(attrs["lines"], start=1):
+            promotion = line.get("promotion")
+            if promotion is not None:
+                issue = promotion_eligibility_issue(
+                    promotion, line["product"], line.get("variant"), branch
+                )
+                if issue:
+                    raise serializers.ValidationError(
+                        {
+                            "lines": [
+                                f"Line {index}: promotion '{promotion.name}' is not eligible: {issue}"
+                            ]
+                        }
+                    )
             prescription = line.get("prescription")
             fulfillment = line.get("fulfillment", FULFILLMENT_IN_STOCK)
             if fulfillment == FULFILLMENT_EXTERNAL:
@@ -3481,3 +3547,259 @@ class SupplierReturnCreditCreateSerializer(serializers.Serializer):
             request.user,
         )
         return bill, return_batch, credit, replayed
+
+
+class PromotionItemSerializer(serializers.ModelSerializer):
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    variant_name = serializers.CharField(source="variant.name", read_only=True)
+
+    class Meta:
+        model = PromotionItem
+        fields = ["id", "product", "variant", "product_name", "variant_name"]
+        read_only_fields = fields
+
+
+class PromotionWriteItemSerializer(serializers.Serializer):
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.all())
+    variant = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.all(), required=False, allow_null=True
+    )
+
+    def validate(self, attrs):
+        variant = attrs.get("variant")
+        if variant is not None and variant.product_id != attrs["product"].pk:
+            raise serializers.ValidationError(
+                {"variant": "This variant does not belong to the selected product."}
+            )
+        return attrs
+
+
+class PromotionSerializer(serializers.ModelSerializer):
+    branch_code = serializers.SerializerMethodField()
+    branch_name = serializers.SerializerMethodField()
+    items = PromotionItemSerializer(many=True, read_only=True)
+    created_by_name = serializers.CharField(
+        source="created_by.full_name", read_only=True
+    )
+    updated_by_name = serializers.CharField(
+        source="updated_by.full_name", read_only=True
+    )
+
+    class Meta:
+        model = Promotion
+        fields = [
+            "id",
+            "name",
+            "branch",
+            "branch_code",
+            "branch_name",
+            "start_date",
+            "end_date",
+            "discount_percent",
+            "is_active",
+            "items",
+            "retry_uuid",
+            "created_by",
+            "created_by_name",
+            "updated_by",
+            "updated_by_name",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_branch_code(self, obj):
+        return obj.branch.code if obj.branch_id else "ALL"
+
+    def get_branch_name(self, obj):
+        return obj.branch.name if obj.branch_id else "All branches"
+
+
+class PromotionWriteSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=160)
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    start_date = serializers.DateField()
+    end_date = serializers.DateField()
+    discount_percent = serializers.DecimalField(
+        max_digits=5, decimal_places=2, min_value=Decimal("0.01"), max_value=Decimal("100")
+    )
+    is_active = serializers.BooleanField(required=False, default=True)
+    items = PromotionWriteItemSerializer(many=True)
+    retry_uuid = serializers.CharField(required=False)
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        # PATCH requests may omit business fields; validate and fingerprint the
+        # effective record after layering the submitted values onto the stored
+        # promotion so partial updates keep their existing scope and dates.
+        if self.instance is not None:
+            current = {
+                "name": self.instance.name,
+                "branch": (
+                    self.instance.branch.code if self.instance.branch_id else ""
+                ),
+                "start_date": self.instance.start_date,
+                "end_date": self.instance.end_date,
+                "discount_percent": self.instance.discount_percent,
+                "is_active": self.instance.is_active,
+                "items": [
+                    {"product": item.product, "variant": item.variant}
+                    for item in self.instance.items.select_related("product", "variant")
+                ],
+            }
+            attrs = {**current, **attrs}
+        if attrs["end_date"] < attrs["start_date"]:
+            raise serializers.ValidationError(
+                {"end_date": "End date cannot be before start date."}
+            )
+        if not attrs.get("items"):
+            raise serializers.ValidationError({"items": "Select at least one item."})
+        seen = set()
+        for item in attrs["items"]:
+            key = (
+                item["product"].pk,
+                item["variant"].pk if item.get("variant") else 0,
+            )
+            if key in seen:
+                raise serializers.ValidationError(
+                    {"items": "Each product/variant may appear only once."}
+                )
+            seen.add(key)
+        attrs["branch"] = resolve_promotion_scope_for_write(
+            request.user, attrs.get("branch")
+        )
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        if not validated_data.get("retry_uuid"):
+            raise serializers.ValidationError(
+                {"retry_uuid": "Provide a UUID retry identifier."}
+            )
+        fingerprint = promotion_fingerprint(validated_data, request.user)
+        existing = Promotion.objects.filter(retry_uuid=validated_data["retry_uuid"]).first()
+        if existing:
+            if existing.request_fingerprint != fingerprint:
+                raise StockConflict()
+            existing._replayed = True
+            return existing
+        items = validated_data.pop("items")
+        promotion = Promotion.objects.create(
+            **validated_data,
+            request_fingerprint=fingerprint,
+            created_by=request.user,
+            updated_by=request.user,
+        )
+        PromotionItem.objects.bulk_create(
+            [PromotionItem(promotion=promotion, **item) for item in items]
+        )
+        return promotion
+
+    def update(self, instance, validated_data):
+        request = self.context["request"]
+        fingerprint = promotion_fingerprint(validated_data, request.user)
+        items = validated_data.pop("items", None)
+        validated_data.pop("retry_uuid", None)
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.updated_by = request.user
+        instance.request_fingerprint = fingerprint
+        instance.save()
+        if items is not None:
+            instance.items.all().delete()
+            PromotionItem.objects.bulk_create(
+                [PromotionItem(promotion=instance, **item) for item in items]
+            )
+        return instance
+
+
+class DailyExpenseSerializer(serializers.ModelSerializer):
+    branch_code = serializers.CharField(source="branch.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    category_label = serializers.SerializerMethodField()
+    payment_method_label = serializers.SerializerMethodField()
+    recorded_by_name = serializers.CharField(
+        source="recorded_by.full_name", read_only=True
+    )
+
+    class Meta:
+        model = DailyExpense
+        fields = [
+            "id",
+            "branch",
+            "branch_code",
+            "branch_name",
+            "expense_date",
+            "category",
+            "category_label",
+            "amount",
+            "payment_method",
+            "payment_method_label",
+            "reference",
+            "note",
+            "recorded_by",
+            "recorded_by_name",
+            "retry_uuid",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_category_label(self, obj):
+        return dict(EXPENSE_CATEGORY_CHOICES).get(obj.category, obj.category)
+
+    def get_payment_method_label(self, obj):
+        return dict(EXPENSE_PAYMENT_METHOD_CHOICES).get(
+            obj.payment_method, obj.payment_method
+        )
+
+
+class DailyExpenseWriteSerializer(serializers.Serializer):
+    branch = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    expense_date = serializers.DateField()
+    category = serializers.ChoiceField(choices=EXPENSE_CATEGORY_CHOICES)
+    amount = serializers.DecimalField(
+        max_digits=14, decimal_places=2, min_value=Decimal("0.01")
+    )
+    payment_method = serializers.ChoiceField(choices=EXPENSE_PAYMENT_METHOD_CHOICES)
+    reference = serializers.CharField(
+        max_length=120, required=False, allow_blank=True, default=""
+    )
+    note = serializers.CharField(required=False, allow_blank=True, default="")
+    retry_uuid = serializers.CharField()
+
+    def validate_retry_uuid(self, value):
+        return validate_retry_uuid(value)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request is None:
+            raise serializers.ValidationError("Request context is required.")
+        attrs["branch"] = resolve_stock_branch_for_write(
+            request.user, attrs.get("branch")
+        )
+        attrs["reference"] = (attrs.get("reference") or "").strip()
+        attrs["note"] = (attrs.get("note") or "").strip()
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        fingerprint = expense_fingerprint(validated_data, request.user)
+        existing = DailyExpense.objects.filter(
+            retry_uuid=validated_data["retry_uuid"]
+        ).first()
+        if existing:
+            if existing.request_fingerprint != fingerprint:
+                raise StockConflict()
+            existing._replayed = True
+            return existing
+        expense = DailyExpense.objects.create(
+            **validated_data,
+            request_fingerprint=fingerprint,
+            recorded_by=request.user,
+        )
+        return expense

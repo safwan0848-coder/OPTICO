@@ -9,6 +9,7 @@ import CustomerReturnDetailsPage from "./pages/CustomerReturnDetails";
 import CustomerReturnFormPage from "./pages/CustomerReturnForm";
 import CustomersPage from "./pages/Customers";
 import DashboardPage from "./pages/Dashboard";
+import DailyExpensesPage from "./pages/DailyExpenses";
 import LoginPage from "./pages/Login";
 import PrescriptionDetailsPage from "./pages/PrescriptionDetails";
 import PrescriptionFormPage from "./pages/PrescriptionForm";
@@ -107,6 +108,10 @@ function AppRoutes() {
         <Route
           path="/pos"
           element={protect(<PosCheckoutPage />)}
+        />
+        <Route
+          path="/expenses"
+          element={protect(<DailyExpensesPage />)}
         />
         <Route
           path="/pos/invoices/:invoiceId/returns/new"

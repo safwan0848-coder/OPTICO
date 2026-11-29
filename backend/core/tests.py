@@ -67,6 +67,13 @@ from .models import (
     ROLE_STAFF,
     ROLE_SUPER_ADMIN,
     ENTRY_SUPPLIER_RETURN,
+    EXPENSE_CATEGORY_MARKETING,
+    EXPENSE_CATEGORY_RENT,
+    EXPENSE_PAYMENT_BANK_TRANSFER,
+    EXPENSE_PAYMENT_UPI,
+    DailyExpense,
+    Promotion,
+    PromotionItem,
     SUPPLIER_RETURN_REASON_DEFECTIVE,
     SUPPLIER_RETURN_REASON_WRONG_ITEM,
     SupplierReturnBatch,
@@ -8095,4 +8102,467 @@ class SupplierReturnConcurrencyTests(TransactionTestCase):
         self.assertEqual(
             VendorBillPayment.objects.get().amount, Decimal("300.00")
         )
+
+
+class PromotionCheckoutApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.today = timezone.localdate()
+        cls.branch_a = Branch.objects.create(code="PROM-A", name="Promotions A")
+        cls.branch_b = Branch.objects.create(code="PROM-B", name="Promotions B")
+        cls.manager_a = User.objects.create_user(
+            "prom.manager.a@optico.local",
+            "Promotions@12345",
+            full_name="Promotions Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.staff_a = User.objects.create_user(
+            "prom.staff.a@optico.local",
+            "Promotions@12345",
+            full_name="Promotions Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.executive = User.objects.create_user(
+            "prom.executive@optico.local",
+            "Promotions@12345",
+            full_name="Promotions Executive",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "prom.admin@optico.local",
+            "Promotions@12345",
+            full_name="Promotions Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+        cls.customer = Customer.objects.create(
+            name="Promotions Customer",
+            phone="9000000301",
+            originating_branch=cls.branch_a,
+            created_by=cls.staff_a,
+            updated_by=cls.staff_a,
+        )
+        cls.product = Product.objects.create(
+            sku="PROM-SKU-01",
+            barcode="PROM-BAR-01",
+            name="Promotions Frame",
+            category="Frames",
+            sell_price=Decimal("1250.00"),
+            gst_rate=Decimal("12.00"),
+        )
+        BranchStock.objects.create(
+            branch=cls.branch_a,
+            product=cls.product,
+            variant=None,
+            quantity_on_hand=20,
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.staff_a)
+
+    def make_promotion(
+        self,
+        name,
+        *,
+        branch=None,
+        percent=Decimal("10.00"),
+        start=None,
+        end=None,
+        active=True,
+    ):
+        promotion = Promotion.objects.create(
+            name=name,
+            branch=branch,
+            start_date=start or (self.today - timedelta(days=1)),
+            end_date=end or (self.today + timedelta(days=1)),
+            discount_percent=percent,
+            is_active=active,
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"qa-promo-{uuid.uuid4()}",
+            created_by=self.manager_a,
+            updated_by=self.manager_a,
+        )
+        PromotionItem.objects.create(promotion=promotion, product=self.product)
+        return promotion
+
+    def sale_payload(self, promotion=None, **overrides):
+        payload = {
+            "customer": self.customer.pk,
+            "sales_executive": self.executive.pk,
+            "lines": [
+                {
+                    "product": self.product.pk,
+                    "quantity": 2,
+                    **({"promotion": promotion.pk} if promotion else {}),
+                }
+            ],
+            "payments": [{"method": "cash", "amount": "2520.00"}],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_eligible_offers_are_branch_and_date_scoped(self):
+        chain = self.make_promotion("Chain wide")
+        branch_b = self.make_promotion("Branch B only", branch=self.branch_b)
+        expired = self.make_promotion(
+            "Expired A",
+            branch=self.branch_a,
+            start=self.today - timedelta(days=10),
+            end=self.today - timedelta(days=1),
+        )
+        inactive = self.make_promotion(
+            "Inactive A", branch=self.branch_a, active=False
+        )
+
+        response = self.client.get("/api/pos/promotions/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        ids = {row["id"] for row in response.data}
+        self.assertEqual(ids, {chain.pk})
+        self.assertNotIn(branch_b.pk, ids)
+        self.assertNotIn(expired.pk, ids)
+        self.assertNotIn(inactive.pk, ids)
+
+        own = self.make_promotion("Branch A offer", branch=self.branch_a)
+        response = self.client.get("/api/pos/promotions/")
+        self.assertEqual(
+            {row["id"] for row in response.data}, {chain.pk, own.pk}
+        )
+        future = self.client.get(
+            "/api/pos/promotions/",
+            {"as_of": (self.today + timedelta(days=5)).isoformat()},
+        )
+        self.assertEqual(future.status_code, status.HTTP_200_OK, future.data)
+        self.assertEqual(future.data, [])
+
+    def test_promotion_write_permissions_and_scope(self):
+        payload = {
+            "name": "Manager scope test",
+            "start_date": self.today.isoformat(),
+            "end_date": (self.today + timedelta(days=2)).isoformat(),
+            "discount_percent": "5.00",
+            "items": [{"product": self.product.pk}],
+            "retry_uuid": str(uuid.uuid4()),
+        }
+
+        self.client.force_authenticate(user=self.staff_a)
+        denied = self.client.post("/api/promotions/", payload, format="json")
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.manager_a)
+        chain_denied = self.client.post(
+            "/api/promotions/", dict(payload, branch="all"), format="json"
+        )
+        self.assertEqual(chain_denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        own = dict(payload, branch="PROM-A", retry_uuid=str(uuid.uuid4()))
+        created = self.client.post("/api/promotions/", own, format="json")
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(created.data["branch_code"], "PROM-A")
+
+        replay = self.client.post("/api/promotions/", own, format="json")
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertEqual(replay.data["id"], created.data["id"])
+
+        self.client.force_authenticate(user=self.admin)
+        admin_payload = dict(payload, retry_uuid=str(uuid.uuid4()))
+        chain = self.client.post("/api/promotions/", admin_payload, format="json")
+        self.assertEqual(chain.status_code, status.HTTP_201_CREATED, chain.data)
+        self.assertEqual(chain.data["branch_code"], "ALL")
+
+    def test_partial_promotion_update_preserves_scope_items_and_dates(self):
+        promotion = self.make_promotion(
+            "Partial update offer", branch=self.branch_a, percent=Decimal("8.00")
+        )
+        original_fingerprint = promotion.request_fingerprint
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            f"/api/promotions/{promotion.pk}/", {"is_active": False}, format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        promotion.refresh_from_db()
+        self.assertFalse(promotion.is_active)
+        self.assertEqual(promotion.branch_id, self.branch_a.pk)
+        self.assertEqual(promotion.discount_percent, Decimal("8.00"))
+        self.assertEqual(promotion.items.count(), 1)
+        self.assertNotEqual(promotion.request_fingerprint, original_fingerprint)
+
+        response = self.client.patch(
+            f"/api/promotions/{promotion.pk}/",
+            {"discount_percent": "12.00"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        promotion.refresh_from_db()
+        self.assertEqual(promotion.discount_percent, Decimal("12.00"))
+        self.assertEqual(promotion.start_date, self.today - timedelta(days=1))
+        self.assertEqual(promotion.end_date, self.today + timedelta(days=1))
+        self.assertEqual(promotion.items.count(), 1)
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_discount_is_applied_before_gst_and_frozen_on_invoice(self):
+        promotion = self.make_promotion("Festive 10 percent", branch=self.branch_a)
+
+        quote = self.client.post(
+            "/api/pos/quote/",
+            {
+                "customer": self.customer.pk,
+                "lines": [
+                    {
+                        "product": self.product.pk,
+                        "quantity": 2,
+                        "promotion": promotion.pk,
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(quote.status_code, status.HTTP_200_OK, quote.data)
+        self.assertEqual(quote.data["subtotal"], "2500.00")
+        self.assertEqual(quote.data["discount"], "250.00")
+        self.assertEqual(quote.data["taxable_subtotal"], "2250.00")
+        self.assertEqual(quote.data["gst_amount"], "270.00")
+        self.assertEqual(quote.data["final_payable"], "2520.00")
+        self.assertEqual(quote.data["lines"][0]["discount_amount"], "250.00")
+
+        response = self.client.post(
+            "/api/pos/finalize/", self.sale_payload(promotion), format="json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["discount"], "250.00")
+        self.assertEqual(response.data["taxable_subtotal"], "2250.00")
+        self.assertEqual(response.data["gst_amount"], "270.00")
+        self.assertEqual(response.data["total"], "2520.00")
+        line = response.data["lines"][0]
+        self.assertEqual(line["promotion"], promotion.pk)
+        self.assertEqual(line["promotion_name"], "Festive 10 percent")
+        self.assertEqual(line["discount_percent"], "10.00")
+        self.assertEqual(line["discount_amount"], "250.00")
+
+        promotion.name = "Edited after sale"
+        promotion.discount_percent = Decimal("50.00")
+        promotion.start_date = self.today - timedelta(days=10)
+        promotion.end_date = self.today - timedelta(days=1)
+        promotion.save()
+
+        invoice = self.client.get(f"/api/pos/invoices/{response.data['id']}/")
+        self.assertEqual(invoice.status_code, status.HTTP_200_OK, invoice.data)
+        self.assertEqual(invoice.data["discount"], "250.00")
+        self.assertEqual(invoice.data["total"], "2520.00")
+        self.assertEqual(
+            invoice.data["lines"][0]["promotion_name"], "Festive 10 percent"
+        )
+        self.assertEqual(invoice.data["lines"][0]["discount_amount"], "250.00")
+
+    @override_settings(OPTICO_POS_RULES=POS_PAYMENT_QA_RULES)
+    def test_expired_and_wrong_branch_promotions_are_rejected_at_checkout(self):
+        expired = self.make_promotion(
+            "Expired offer",
+            branch=self.branch_a,
+            start=self.today - timedelta(days=10),
+            end=self.today - timedelta(days=1),
+        )
+        wrong_branch = self.make_promotion("Other branch offer", branch=self.branch_b)
+
+        for promotion in (expired, wrong_branch):
+            quote = self.client.post(
+                "/api/pos/quote/",
+                {
+                    "customer": self.customer.pk,
+                    "lines": [
+                        {
+                            "product": self.product.pk,
+                            "quantity": 1,
+                            "promotion": promotion.pk,
+                        }
+                    ],
+                },
+                format="json",
+            )
+            self.assertEqual(quote.status_code, status.HTTP_200_OK, quote.data)
+            self.assertEqual(quote.data["status"], "blocked")
+            self.assertTrue(quote.data["lines"][0]["promotion_issue"])
+
+            finalize = self.client.post(
+                "/api/pos/finalize/",
+                self.sale_payload(
+                    promotion,
+                    lines=[
+                        {
+                            "product": self.product.pk,
+                            "quantity": 1,
+                            "promotion": promotion.pk,
+                        }
+                    ],
+                    payments=[{"method": "cash", "amount": "1400.00"}],
+                ),
+                format="json",
+            )
+            self.assertEqual(finalize.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(PosInvoice.objects.count(), 0)
+
+
+class DailyExpenseApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.today = timezone.localdate()
+        cls.day1 = cls.today - timedelta(days=1)
+        cls.old_day = cls.today - timedelta(days=10)
+        cls.branch_a = Branch.objects.create(code="EXP-A", name="Expenses A")
+        cls.branch_b = Branch.objects.create(code="EXP-B", name="Expenses B")
+        cls.manager_a = User.objects.create_user(
+            "expense.manager.a@optico.local",
+            "Expenses@12345",
+            full_name="Expense Manager A",
+            role=ROLE_MANAGER,
+            branch=cls.branch_a,
+        )
+        cls.manager_b = User.objects.create_user(
+            "expense.manager.b@optico.local",
+            "Expenses@12345",
+            full_name="Expense Manager B",
+            role=ROLE_MANAGER,
+            branch=cls.branch_b,
+        )
+        cls.staff_a = User.objects.create_user(
+            "expense.staff.a@optico.local",
+            "Expenses@12345",
+            full_name="Expense Staff A",
+            role=ROLE_STAFF,
+            branch=cls.branch_a,
+        )
+        cls.admin = User.objects.create_superuser(
+            "expense.admin@optico.local",
+            "Expenses@12345",
+            full_name="Expense Head Office",
+            role=ROLE_SUPER_ADMIN,
+        )
+
+    def setUp(self):
+        self.client.force_authenticate(user=self.manager_a)
+
+    def payload(self, **overrides):
+        data = {
+            "expense_date": self.today.isoformat(),
+            "category": EXPENSE_CATEGORY_MARKETING,
+            "amount": "1250.00",
+            "payment_method": EXPENSE_PAYMENT_UPI,
+            "reference": "UPI-EXPENSE-1",
+            "note": "Local SMS campaign",
+            "retry_uuid": str(uuid.uuid4()),
+        }
+        data.update(overrides)
+        return data
+
+    def create_expense(self, branch, day, amount, category, **overrides):
+        return DailyExpense.objects.create(
+            branch=branch,
+            expense_date=day,
+            category=category,
+            amount=Decimal(amount),
+            payment_method=EXPENSE_PAYMENT_BANK_TRANSFER,
+            reference=f"QA-{uuid.uuid4()}",
+            note="Synthetic expense",
+            retry_uuid=uuid.uuid4(),
+            request_fingerprint=f"qa-expense-{uuid.uuid4()}",
+            recorded_by=self.manager_a,
+            **overrides,
+        )
+
+    def test_manager_records_expense_with_audit_and_idempotent_replay(self):
+        payload = self.payload()
+        response = self.client.post("/api/expenses/", payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["branch_code"], "EXP-A")
+        self.assertEqual(response.data["recorded_by"], self.manager_a.pk)
+        self.assertEqual(response.data["amount"], "1250.00")
+        self.assertEqual(response.data["category_label"], "Marketing & SMS")
+
+        replay = self.client.post("/api/expenses/", payload, format="json")
+        self.assertEqual(replay.status_code, status.HTTP_200_OK, replay.data)
+        self.assertEqual(replay.data["id"], response.data["id"])
+        self.assertEqual(DailyExpense.objects.count(), 1)
+
+    def test_expense_writes_enforce_branch_permissions(self):
+        self.client.force_authenticate(user=self.staff_a)
+        staff = self.client.post("/api/expenses/", self.payload(), format="json")
+        self.assertEqual(staff.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.manager_a)
+        override = self.client.post(
+            "/api/expenses/", self.payload(branch="EXP-B"), format="json"
+        )
+        self.assertEqual(override.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin)
+        missing_branch = self.client.post(
+            "/api/expenses/", self.payload(), format="json"
+        )
+        self.assertEqual(missing_branch.status_code, status.HTTP_400_BAD_REQUEST)
+        explicit = self.client.post(
+            "/api/expenses/",
+            self.payload(branch="EXP-B", retry_uuid=str(uuid.uuid4())),
+            format="json",
+        )
+        self.assertEqual(explicit.status_code, status.HTTP_201_CREATED, explicit.data)
+        self.assertEqual(explicit.data["branch_code"], "EXP-B")
+
+    def test_expense_list_is_branch_and_date_filtered_with_totals(self):
+        self.create_expense(
+            self.branch_a, self.day1, Decimal("100.00"), EXPENSE_CATEGORY_MARKETING
+        )
+        self.create_expense(
+            self.branch_a, self.today, Decimal("250.00"), EXPENSE_CATEGORY_RENT
+        )
+        self.create_expense(
+            self.branch_a, self.old_day, Decimal("999.00"), EXPENSE_CATEGORY_RENT
+        )
+        self.create_expense(
+            self.branch_b, self.day1, Decimal("500.00"), EXPENSE_CATEGORY_MARKETING
+        )
+
+        params = {"preset": "custom", "start": self.day1.isoformat(), "end": self.today.isoformat()}
+        response = self.client.get("/api/expenses/", params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["totals"]["count"], 2)
+        self.assertEqual(response.data["totals"]["amount"], "350.00")
+        self.assertEqual(response.data["totals"]["basis"], "expense_date")
+        self.assertEqual(
+            {row["branch_code"] for row in response.data["results"]}, {"EXP-A"}
+        )
+
+        filtered = self.client.get("/api/expenses/", dict(params, category=EXPENSE_CATEGORY_MARKETING))
+        self.assertEqual(filtered.data["totals"]["amount"], "100.00")
+        self.assertEqual(filtered.data["totals"]["count"], 1)
+
+        self.client.force_authenticate(user=self.manager_b)
+        other = self.client.get("/api/expenses/", params)
+        self.assertEqual(other.data["totals"]["amount"], "500.00")
+
+        self.client.force_authenticate(user=self.manager_a)
+        denied = self.client.get("/api/expenses/", dict(params, branch="EXP-B"))
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_dashboard_expenses_are_separate_from_sales_collections(self):
+        self.create_expense(
+            self.branch_a, self.today, Decimal("175.00"), EXPENSE_CATEGORY_MARKETING
+        )
+        response = self.client.get(
+            "/api/dashboard/",
+            {
+                "preset": "custom",
+                "start": self.today.isoformat(),
+                "end": self.today.isoformat(),
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        expenses = response.data["totals"]["operating_expenses"]
+        self.assertEqual(expenses["amount"], "175.00")
+        self.assertEqual(expenses["basis"], "expense_date")
+        self.assertIn("separately", expenses["note"])
+        self.assertEqual(response.data["totals"]["billed_amount"], "0.00")
+        self.assertEqual(response.data["totals"]["gross_collected_amount"], "0.00")
 

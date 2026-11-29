@@ -1,0 +1,13 @@
+ backend/core/migrations/0020_supplier_returns.py | 119 [32m++++[m
+ backend/core/models.py                           | 169 [32m+++++[m
+ backend/core/serializers.py                      | 235 [32m+++++++[m
+ backend/core/supplier_return_service.py          | 317 [32m+++++++++[m
+ backend/core/tests.py                            | 785 [32m+++++++++++++++++++++++[m
+ backend/core/urls.py                             |  10 [32m+[m
+ backend/core/views.py                            |  94 [32m++[m[31m-[m
+ docs/supplier-returns.md                         | 152 [32m+++++[m
+ docs/vendor-purchases.md                         |   6 [32m+[m[31m-[m
+ frontend/src/pages/VendorBillDetails.jsx         | 591 [32m+++++++++++++++++[m
+ frontend/src/vendorPurchaseHelpers.js            |  39 [32m++[m
+ "plit-tender refunds\357\200\242"                |  17 [32m+[m
+ 12 files changed, 2531 insertions(+), 3 deletions(-)

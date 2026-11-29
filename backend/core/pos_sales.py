@@ -26,6 +26,7 @@ from .models import (
     PosPayment,
     Product,
     ProductVariant,
+    Promotion,
     StockMovement,
     User,
 )
@@ -36,6 +37,7 @@ from .pos_rules import (
     missing_pos_rules,
     pos_rules,
 )
+from .promotion_service import promotion_eligibility_issue
 from .refund_service import (
     format_money,
     payment_breakdown_snapshot,
@@ -81,6 +83,7 @@ def fingerprint(data, actor):
             (
                 line["product"].pk,
                 f"v{line['variant'].pk}" if line.get("variant") else "-",
+                f"p{line['promotion'].pk}" if line.get("promotion") else "-",
                 line["quantity"],
                 line.get("fulfillment", FULFILLMENT_IN_STOCK),
                 line.get("prescription").pk if line.get("prescription") else 0,
@@ -115,6 +118,10 @@ def invoice_payload(invoice, replayed=False):
             "gst_amount": str(line.gst_amount),
             "line_total": str(line.line_total),
             "price_source": line.price_source,
+            "promotion": line.promotion_id,
+            "promotion_name": line.promotion_name,
+            "discount_percent": str(line.discount_percent),
+            "discount_amount": str(line.discount_amount),
             "return_eligible": return_state["eligible"],
             "returned_quantity": return_state["returned_quantity"],
             "returnable_quantity": return_state["returnable_quantity"],
@@ -171,6 +178,7 @@ def invoice_payload(invoice, replayed=False):
         "taxable_subtotal": str(invoice.taxable_subtotal),
         "gst_amount": str(invoice.gst_amount),
         "round_off": str(invoice.round_off),
+        "discount": str(invoice.discount_amount),
         "total": str(invoice.total),
         "paid": str(invoice.paid),
         "balance": "0.00" if is_cancelled else str(invoice.total - invoice.paid),
@@ -301,6 +309,22 @@ def finalize_sale(data, actor):
                     issues = validate_pos_sale_item(product, variant)
                     if issues:
                         raise ValidationError({"lines": issues})
+                    promotion = None
+                    if line.get("promotion"):
+                        promotion = Promotion.objects.select_for_update().get(
+                            pk=line["promotion"].pk
+                        )
+                        issue = promotion_eligibility_issue(
+                            promotion, product, variant, locked_branch
+                        )
+                        if issue:
+                            raise ValidationError(
+                                {
+                                    "lines": [
+                                        f"Promotion '{promotion.name}' is not eligible: {issue}"
+                                    ]
+                                }
+                            )
                     fulfillment = line.get("fulfillment", FULFILLMENT_IN_STOCK)
                     prescription = line.get("prescription")
                     lab_or_supplier = (line.get("lab_or_supplier") or "").strip()
@@ -308,6 +332,7 @@ def finalize_sale(data, actor):
                     spec_key = (
                         product.pk,
                         f"v{variant.pk}" if variant else "-",
+                        f"p{promotion.pk}" if promotion else "-",
                         fulfillment,
                         prescription.pk if prescription else 0,
                         lab_or_supplier,
@@ -317,6 +342,7 @@ def finalize_sale(data, actor):
                         line_specs[spec_key] = {
                             "product": product,
                             "variant": variant,
+                            "promotion": promotion,
                             "quantity": 0,
                             "fulfillment": fulfillment,
                             "prescription": prescription,
@@ -382,7 +408,16 @@ def finalize_sale(data, actor):
                         if variant and variant.gst_rate is not None
                         else product.gst_rate
                     )
-                    totals = calculate_line(price, rate, spec["quantity"], rules)
+                    promotion = spec["promotion"]
+                    totals = calculate_line(
+                        price,
+                        rate,
+                        spec["quantity"],
+                        rules,
+                        discount_percent=(
+                            promotion.discount_percent if promotion else Decimal("0")
+                        ),
+                    )
                     if totals is None:
                         raise ValidationError({"configuration": "GST and rounding rules are required."})
                     snapshots.append(
@@ -391,10 +426,19 @@ def finalize_sale(data, actor):
                             "unit_price": Decimal(price).quantize(Decimal("0.01")),
                             "gst_rate": Decimal(rate),
                             "price_source": "variant" if variant and variant.sell_price is not None else "product",
+                            "promotion_id": promotion.pk if promotion else None,
+                            "promotion_name": promotion.name if promotion else "",
+                            "discount_percent": (
+                                promotion.discount_percent if promotion else Decimal("0.00")
+                            ),
                             **totals,
                         }
                     )
                 aggregate = calculate_totals(snapshots, rules)
+                discount_total = sum(
+                    (snapshot["discount_amount"] for snapshot in snapshots),
+                    Decimal("0.00"),
+                ).quantize(Decimal("0.01"))
                 if aggregate is None or aggregate["total"] <= 0:
                     raise ValidationError({"configuration": "The POS quote cannot be finalized."})
                 sale_payments = [dict(tender) for tender in data["payments"]]
@@ -432,6 +476,7 @@ def finalize_sale(data, actor):
                     taxable_subtotal=aggregate["taxable_subtotal"],
                     gst_amount=aggregate["gst_amount"],
                     round_off=aggregate["round_off"],
+                    discount_amount=discount_total,
                     total=aggregate["total"],
                     paid=initial_paid,
                     rules_snapshot={
@@ -487,6 +532,10 @@ def finalize_sale(data, actor):
                         gst_amount=snapshot["gst_amount"],
                         line_total=snapshot["line_total"],
                         price_source=snapshot["price_source"],
+                        promotion_id=snapshot["promotion_id"],
+                        promotion_name=snapshot["promotion_name"],
+                        discount_percent=snapshot["discount_percent"],
+                        discount_amount=snapshot["discount_amount"],
                     )
                     stock_deducted = False
                     if snapshot["fulfillment"] == FULFILLMENT_IN_STOCK:

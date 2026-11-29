@@ -19,6 +19,7 @@ from .models import (
     ORDER_STATUS_CHOICES,
     Branch,
     BranchStock,
+    DailyExpense,
     InvoiceCancellation,
     Order,
     PosInvoice,
@@ -331,6 +332,29 @@ def _pending_orders(orders):
     }
 
 
+def _expense_totals(expenses):
+    """Summarize branch expenses by their own date, never as sales collections."""
+    rows = list(
+        expenses.values("category").annotate(amount=Sum("amount")).order_by("category")
+    )
+    return {
+        "amount": _money(sum((row["amount"] or ZERO for row in rows), ZERO)),
+        "count": expenses.count(),
+        "by_category": [
+            {
+                "category": row["category"],
+                "amount": _money(row["amount"] or ZERO),
+            }
+            for row in rows
+        ],
+        "basis": "expense_date",
+        "note": (
+            "Operating expenses are recorded by managers and reported separately "
+            "from billed sales and payment collections."
+        ),
+    }
+
+
 def build_dashboard_summary(user, params):
     """Build the complete read-only dashboard payload for one branch scope."""
     period = resolve_period(params)
@@ -343,6 +367,7 @@ def build_dashboard_summary(user, params):
     payments = scoped(PosPayment.objects.all())
     refunds = scoped(PosRefund.objects.all())
     cancellations = scoped(InvoiceCancellation.objects.all())
+    expenses = scoped(DailyExpense.objects.all())
     stock_rows = scoped(BranchStock.objects.all())
     orders = scoped(Order.objects.all())
 
@@ -361,6 +386,10 @@ def build_dashboard_summary(user, params):
         cancelled_at__gte=period["start_at"],
         cancelled_at__lt=period["end_at"],
     )
+    period_expenses = expenses.filter(
+        expense_date__gte=period["start_date"],
+        expense_date__lte=period["end_date"],
+    )
 
     now_local = datetime.now(_shop_zone())
     return {
@@ -375,6 +404,7 @@ def build_dashboard_summary(user, params):
             **_period_totals(
                 period_invoices, period_payments, period_refunds, period_cancellations
             ),
+            "operating_expenses": _expense_totals(period_expenses),
             "outstanding_snapshot": {
                 **_financial_snapshot(invoices, payments, refunds),
                 "as_of": now_local.isoformat(),

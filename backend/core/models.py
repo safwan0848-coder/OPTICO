@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import Q, Sum
+from django.db.models import F, Q, Sum
 import json
 import uuid
 
@@ -76,6 +76,40 @@ REFUND_METHOD_CHOICES = [
     ("upi", "UPI"),
     ("gpay", "GPay"),
     (REFUND_METHOD_SPLIT, "Split tender"),
+]
+
+EXPENSE_CATEGORY_PACKAGING = "packaging_consumables"
+EXPENSE_CATEGORY_ELECTRICITY = "electricity"
+EXPENSE_CATEGORY_MAINTENANCE = "store_maintenance"
+EXPENSE_CATEGORY_MARKETING = "marketing_sms"
+EXPENSE_CATEGORY_RENT = "showroom_rent"
+EXPENSE_CATEGORY_SALARIES = "salaries_incentives"
+EXPENSE_CATEGORY_OFFICE_SUPPLIES = "office_supplies"
+EXPENSE_CATEGORY_OTHER = "other"
+EXPENSE_CATEGORY_CHOICES = [
+    (EXPENSE_CATEGORY_PACKAGING, "Packaging & Consumables"),
+    (EXPENSE_CATEGORY_ELECTRICITY, "Electricity (BESCOM)"),
+    (EXPENSE_CATEGORY_MAINTENANCE, "Store Maintenance"),
+    (EXPENSE_CATEGORY_MARKETING, "Marketing & SMS"),
+    (EXPENSE_CATEGORY_RENT, "Showroom Rent"),
+    (EXPENSE_CATEGORY_SALARIES, "Salaries & Incentives"),
+    (EXPENSE_CATEGORY_OFFICE_SUPPLIES, "Office Supplies"),
+    (EXPENSE_CATEGORY_OTHER, "Other"),
+]
+
+EXPENSE_PAYMENT_CASH = "cash_drawer"
+EXPENSE_PAYMENT_PETTY_CASH = "petty_cash"
+EXPENSE_PAYMENT_UPI = "upi"
+EXPENSE_PAYMENT_BANK_TRANSFER = "bank_transfer"
+EXPENSE_PAYMENT_CORPORATE_CARD = "corporate_card"
+EXPENSE_PAYMENT_OTHER = "other"
+EXPENSE_PAYMENT_METHOD_CHOICES = [
+    (EXPENSE_PAYMENT_CASH, "Cash Drawer"),
+    (EXPENSE_PAYMENT_PETTY_CASH, "Petty Cash #01"),
+    (EXPENSE_PAYMENT_UPI, "UPI (GPay / PhonePe)"),
+    (EXPENSE_PAYMENT_BANK_TRANSFER, "Bank Transfer (NEFT/RTGS)"),
+    (EXPENSE_PAYMENT_CORPORATE_CARD, "Corporate Credit Card"),
+    (EXPENSE_PAYMENT_OTHER, "Other"),
 ]
 
 CANCELLATION_REASON_CUSTOMER_REQUEST = "customer_request"
@@ -610,6 +644,9 @@ class PosInvoice(models.Model):
     taxable_subtotal = models.DecimalField(max_digits=14, decimal_places=2)
     gst_amount = models.DecimalField(max_digits=14, decimal_places=2)
     round_off = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    discount_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
     total = models.DecimalField(max_digits=14, decimal_places=2)
     paid = models.DecimalField(max_digits=14, decimal_places=2)
     rules_snapshot = models.JSONField(default=dict)
@@ -642,6 +679,16 @@ class PosInvoiceLine(models.Model):
     gst_amount = models.DecimalField(max_digits=14, decimal_places=2)
     line_total = models.DecimalField(max_digits=14, decimal_places=2)
     price_source = models.CharField(max_length=16)
+    # Deliberately plain snapshots: editing or deleting the promotion must never
+    # change a finalized invoice.
+    promotion_id = models.PositiveIntegerField(null=True, blank=True)
+    promotion_name = models.CharField(max_length=160, blank=True, default="")
+    discount_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal("0.00")
+    )
+    discount_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
 
     class Meta:
         ordering = ["line_number"]
@@ -1817,3 +1864,131 @@ class SupplierReturnCredit(models.Model):
             f"Credit {self.credit_amount} for {self.return_batch.return_number} "
             f"(applied {self.applied_amount}, unapplied {self.unapplied_amount})"
         )
+
+
+class Promotion(models.Model):
+    """Dated percentage discount, scoped to one branch or all branches."""
+
+    name = models.CharField(max_length=160)
+    branch = models.ForeignKey(
+        Branch,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="promotions",
+        help_text="Leave blank for a chain-wide promotion.",
+    )
+    start_date = models.DateField()
+    end_date = models.DateField()
+    discount_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01")), MaxValueValidator(Decimal("100"))],
+    )
+    is_active = models.BooleanField(default=True)
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    created_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="promotions_created"
+    )
+    updated_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="promotions_updated"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-start_date", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(end_date__gte=F("start_date")),
+                name="promotion_end_date_not_before_start",
+            ),
+            models.CheckConstraint(
+                condition=Q(discount_percent__gt=0), name="promotion_percent_positive"
+            ),
+            models.CheckConstraint(
+                condition=Q(discount_percent__lte=100), name="promotion_percent_max_100"
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["branch", "-start_date"]),
+            models.Index(fields=["is_active", "start_date", "end_date"]),
+        ]
+
+    def __str__(self):
+        scope = self.branch.code if self.branch_id else "ALL"
+        return f"{self.name} ({self.discount_percent}% {scope})"
+
+
+class PromotionItem(models.Model):
+    """One selected product, optionally narrowed to an exact variant."""
+
+    promotion = models.ForeignKey(
+        Promotion, on_delete=models.CASCADE, related_name="items"
+    )
+    product = models.ForeignKey(
+        Product, on_delete=models.PROTECT, related_name="promotion_items"
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="promotion_items",
+    )
+
+    class Meta:
+        ordering = ["promotion_id", "product_id", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["promotion", "product", "variant"],
+                name="uniq_promotion_item_product_variant",
+            )
+        ]
+
+    def __str__(self):
+        suffix = f" / {self.variant.name}" if self.variant_id else ""
+        return f"{self.product.name}{suffix}"
+
+
+class DailyExpense(models.Model):
+    """One audited branch expense recorded by an authorized manager."""
+
+    branch = models.ForeignKey(
+        Branch, on_delete=models.PROTECT, related_name="daily_expenses"
+    )
+    expense_date = models.DateField()
+    category = models.CharField(max_length=32, choices=EXPENSE_CATEGORY_CHOICES)
+    amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    payment_method = models.CharField(
+        max_length=32, choices=EXPENSE_PAYMENT_METHOD_CHOICES
+    )
+    reference = models.CharField(max_length=120, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    retry_uuid = models.UUIDField(unique=True)
+    request_fingerprint = models.CharField(max_length=64)
+    recorded_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="daily_expenses_recorded"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-expense_date", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(amount__gt=0), name="daily_expense_amount_positive"
+            )
+        ]
+        indexes = [
+            models.Index(fields=["branch", "-expense_date"]),
+            models.Index(fields=["expense_date", "category"]),
+        ]
+
+    def __str__(self):
+        return f"{self.expense_date} {self.category} {self.amount}"

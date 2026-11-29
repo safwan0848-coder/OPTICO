@@ -79,12 +79,21 @@ def quantize_money(value):
     return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def calculate_line(unit_price, gst_rate, quantity, rules=None):
-    """Calculate and snapshot a GST line according to the configured basis."""
+def calculate_line(unit_price, gst_rate, quantity, rules=None, discount_percent=None):
+    """Calculate and snapshot a GST line according to the configured basis.
+
+    A promotion discount is applied to the line's pre-tax catalog amount before
+    the existing inclusive/exclusive GST and half-up rounding rules run.
+    """
     rules = rules if rules is not None else pos_rules()
     basis = rules.get("gst_price_basis")
     rate = Decimal(gst_rate)
     gross_or_taxable = Decimal(unit_price) * int(quantity)
+    percent = Decimal(discount_percent or "0")
+    if percent < 0 or percent > 100:
+        return None
+    discount_amount = quantize_money(gross_or_taxable * percent / Decimal("100"))
+    gross_or_taxable -= discount_amount
     multiplier = Decimal("1") + (rate / Decimal("100"))
     if basis == "inclusive":
         total = quantize_money(gross_or_taxable)
@@ -97,6 +106,7 @@ def calculate_line(unit_price, gst_rate, quantity, rules=None):
     else:
         return None
     return {
+        "discount_amount": discount_amount,
         "taxable_value": taxable,
         "gst_amount": tax,
         "line_total": total,

@@ -104,6 +104,9 @@ export default function AppShell({ children, contentClassName = "" }) {
           <NavLink to="/pos" className={navClass}>
             Billing &amp; POS
           </NavLink>
+          <NavLink to="/expenses" className={navClass}>
+            Daily expenses
+          </NavLink>
           <span className="app-nav-link app-nav-link-disabled">Reports</span>
           {canWrite ? (
             <NavLink to="/settings/branches" className={navClass}>
@@ -167,6 +170,9 @@ export default function AppShell({ children, contentClassName = "" }) {
             </NavLink>
             <NavLink to="/pos" className={navClass}>
               Billing &amp; POS
+            </NavLink>
+            <NavLink to="/expenses" className={navClass}>
+              Expenses
             </NavLink>
             <NavLink to="/suppliers" end className={navClass}>
               Vendors

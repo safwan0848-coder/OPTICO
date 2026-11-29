@@ -7,6 +7,7 @@ import "./stock.css";
 import "./stockAdjustment.css";
 import "./customer.css";
 import "./pos.css";
+import "./expenses.css";
 import "./branch-management.css";
 import "./transfer.css";
 import "./excelImport.css";

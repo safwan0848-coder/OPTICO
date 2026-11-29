@@ -25,8 +25,9 @@ export function cartKey(
   productId,
   variantId,
   fulfillment = FULFILLMENT_IN_STOCK,
+  promotionId = null,
 ) {
-  return `${productId}:${variantId || "product"}:${fulfillment}`;
+  return `${productId}:${variantId || "product"}:${fulfillment}:${promotionId || "none"}`;
 }
 
 export function formatOrderDate(value, includeTime = false) {
@@ -181,6 +182,7 @@ export function saleLinePayload(line) {
     quantity: Number(line.quantity),
     fulfillment,
     ...(line.variantId ? { variant: Number(line.variantId) } : {}),
+    ...(line.promotionId ? { promotion: Number(line.promotionId) } : {}),
   };
 
   if (fulfillment === FULFILLMENT_EXTERNAL) {
@@ -207,6 +209,7 @@ export function saleLineFingerprint(line) {
   return [
     line.productId,
     line.variantId || null,
+    line.promotionId || null,
     Number(line.quantity),
     line.fulfillment || FULFILLMENT_IN_STOCK,
     line.fulfillment === FULFILLMENT_EXTERNAL
@@ -217,4 +220,26 @@ export function saleLineFingerprint(line) {
       : "",
     line.fulfillment === FULFILLMENT_EXTERNAL ? line.expected_date || "" : "",
   ];
+}
+
+/** Client-side mirror of the server's product/variant promotion scope rules. */
+export function promotionMatchesLine(promotion, line) {
+  if (!promotion || !line) return false;
+  const productId = Number(line.productId);
+  const variantId = line.variantId ? Number(line.variantId) : null;
+  return (promotion.items || []).some((item) => {
+    if (Number(item.product) !== productId) return false;
+    if (variantId !== null) {
+      return item.variant === null || item.variant === undefined
+        ? true
+        : Number(item.variant) === variantId;
+    }
+    return item.variant === null || item.variant === undefined;
+  });
+}
+
+export function eligiblePromotionsForLine(promotions, line) {
+  return (promotions || []).filter((promotion) =>
+    promotionMatchesLine(promotion, line),
+  );
 }

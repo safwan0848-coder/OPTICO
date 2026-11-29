@@ -1,0 +1,41 @@
+/*
+ * Daily Expenses v1 — scoped adaptation of the approved Stitch screen
+ * `expense-management/b0cd5f55c98a402f865d65e6f6a18069`.
+ *
+ * Utility classes (colors, spacing, typography, radii) are preserved as-is:
+ * tailwind.config.js already mirrors the exact Stitch `theme.extend` tokens,
+ * and `important: ".pos-page"` keeps their generated output scoped to this
+ * page. Only the shell/container primitives need plain CSS because they are
+ * not emitted by Tailwind. Scope is `.pos-page.expenses-page`.
+ */
+
+.app-content.app-content-expenses {
+  padding: 0;
+}
+
+.pos-page.expenses-page {
+  min-height: calc(100vh - 64px);
+}
+
+.expenses-page .expense-container {
+  width: 100%;
+  max-width: 1680px;
+  margin: 0 auto;
+  padding: 1.25rem;
+}
+
+@media (min-width: 1024px) {
+  .expenses-page .expense-container {
+    padding: 1.5rem 2rem;
+  }
+}
+
+/*
+ * Utility-to-scoped-CSS mappings (only where a Stitch utility has no Tailwind
+ * equivalent under the current config):
+ *   - Stitch `animate-in fade-in duration-200` on the modal → no Tailwind
+ *     animation utility is configured; the overlay is mounted conditionally,
+ *     so no keyframe is required for the same visible result.
+ *   - Stitch `hover:shadow-md` on summary cards → `shadow-sm` is retained and
+ *     the hover lift is intentionally omitted on this adapted ledger screen.
+ */

@@ -136,6 +136,9 @@ export default function DashboardPage() {
   const lowStock = summary?.low_stock;
   const pendingOrders = summary?.pending_orders;
   const methods = totals?.by_method || [];
+  const operatingExpenses = totals?.operating_expenses;
+  const expenseCategories = operatingExpenses?.by_category || [];
+  const expenseTotal = Number(operatingExpenses?.amount || 0);
   const gross = Number(totals?.gross_collected_amount || 0);
   const customIncomplete = preset === "custom" && (!start || !end);
 
@@ -305,6 +308,51 @@ export default function DashboardPage() {
             </section>
 
             <p className="dash-snapshot-note">{snapshot.note}</p>
+
+            <section
+              className="dash-panel dash-expense-panel"
+              aria-label="Operating expenses"
+            >
+              <header className="dash-panel-header">
+                <div>
+                  <span className="dash-label">Operating expenses</span>
+                  <h2>Manager-recorded branch expenditure</h2>
+                </div>
+                <span className="dash-pill">
+                  {money(operatingExpenses?.amount)} · {operatingExpenses?.count || 0} vouchers
+                </span>
+              </header>
+              {expenseCategories.length ? (
+                <ul className="dash-method-list">
+                  {expenseCategories.map((category) => {
+                    const amount = Number(category.amount || 0);
+                    const width = expenseTotal
+                      ? Math.max(2, (amount / expenseTotal) * 100)
+                      : 0;
+                    return (
+                      <li key={category.category}>
+                        <div className="dash-method-copy">
+                          <span>{category.category.replaceAll("_", " ")}</span>
+                          <strong>{money(category.amount)}</strong>
+                        </div>
+                        <div className="dash-meter" aria-hidden="true">
+                          <span style={{ width: `${width}%` }} />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <EmptyState
+                  title="No operating expenses in this period"
+                  detail="Manager-recorded expenses appear here by expense date, never as sales collections."
+                />
+              )}
+              <footer className="dash-panel-footer">
+                {operatingExpenses?.note ||
+                  "Operating expenses are reported separately from billed sales and payment collections."}
+              </footer>
+            </section>
 
             <section className="dash-detail-grid" aria-label="Operational details">
               <article className="dash-panel">

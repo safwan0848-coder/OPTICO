@@ -179,4 +179,16 @@ urlpatterns = [
         views.SupplierReturnCreditView.as_view(),
         name="supplier-return-credit",
     ),
+    path("promotions/", views.PromotionListCreateView.as_view(), name="promotion-list"),
+    path(
+        "promotions/<int:pk>/",
+        views.PromotionDetailView.as_view(),
+        name="promotion-detail",
+    ),
+    path(
+        "pos/promotions/",
+        views.PosEligiblePromotionsView.as_view(),
+        name="pos-promotion-eligible",
+    ),
+    path("expenses/", views.DailyExpenseListCreateView.as_view(), name="expense-list"),
 ]

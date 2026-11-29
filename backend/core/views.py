@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+from datetime import date
+
 from django.db.models import Q, Sum
 from django.http import HttpResponse
 from rest_framework import generics, serializers, status
@@ -15,12 +17,13 @@ from .branch_access import (
     resolve_stock_branch_for_write,
     stock_queryset_for,
 )
-from .dashboard_service import build_dashboard_summary
+from .dashboard_service import build_dashboard_summary, resolve_period
 from .models import (
     Branch,
     BranchStock,
     Customer,
     CustomerReturn,
+    DailyExpense,
     ENTRY_TYPE_CHOICES,
     InvoiceCancellation,
     ORDER_DELIVERED,
@@ -35,6 +38,7 @@ from .models import (
     PosInvoice,
     PosRefund,
     PosRefundBatch,
+    Promotion,
     StockMovement,
     StockTransfer,
     Supplier,
@@ -42,6 +46,10 @@ from .models import (
     VendorBill,
     User,
     normalize_phone_number,
+)
+from .promotion_service import (
+    eligible_promotions,
+    serialize_eligible_promotion,
 )
 from .permissions import (
     CanManageCustomers,
@@ -59,6 +67,8 @@ from .serializers import (
     CustomerReturnSerializer,
     CustomerReturnWriteSerializer,
     CustomerSerializer,
+    DailyExpenseSerializer,
+    DailyExpenseWriteSerializer,
     PositiveWholeNumberField,
     PrescriptionSerializer,
     StockImportBatchSerializer,
@@ -67,6 +77,8 @@ from .serializers import (
     customer_match_summary,
     ProductVariantSerializer,
     ProductSerializer,
+    PromotionSerializer,
+    PromotionWriteSerializer,
     OpticoTokenObtainPairSerializer,
     OrderActionSerializer,
     OrderSerializer,
@@ -143,6 +155,197 @@ class DashboardSummaryView(APIView):
 
     def get(self, request):
         return Response(build_dashboard_summary(request.user, request.query_params))
+
+
+def _scoped_promotion_queryset(user, raw_branch):
+    scope, branch_id = resolve_branch_filter(user, raw_branch)
+    queryset = Promotion.objects.select_related("branch").prefetch_related(
+        "items__product", "items__variant"
+    )
+    if scope == "single":
+        queryset = queryset.filter(Q(branch__isnull=True) | Q(branch_id=branch_id))
+    return queryset
+
+
+class PromotionListCreateView(generics.ListCreateAPIView):
+    """Dated item discounts; managers write their own branch only."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanPostStockEntry()]
+        return [IsAuthenticated()]
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return PromotionWriteSerializer
+        return PromotionSerializer
+
+    def get_queryset(self):
+        queryset = _scoped_promotion_queryset(
+            self.request.user, self.request.query_params.get("branch")
+        )
+        params = self.request.query_params
+        active = (params.get("active") or "").strip().lower()
+        if active in {"true", "1"}:
+            queryset = queryset.filter(is_active=True)
+        elif active in {"false", "0"}:
+            queryset = queryset.filter(is_active=False)
+        for field, lookup in (("start", "end_date__gte"), ("end", "start_date__lte")):
+            raw = (params.get(field) or "").strip()
+            if raw:
+                try:
+                    value = date.fromisoformat(raw)
+                except ValueError as exc:
+                    raise ValidationError(
+                        {field: "Dates must use YYYY-MM-DD format."}
+                    ) from exc
+                queryset = queryset.filter(**{lookup: value})
+        return queryset.order_by("-start_date", "-id")
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        promotion = serializer.save()
+        return Response(
+            PromotionSerializer(promotion).data,
+            status=(
+                status.HTTP_200_OK
+                if getattr(promotion, "_replayed", False)
+                else status.HTTP_201_CREATED
+            ),
+        )
+
+
+class PromotionDetailView(generics.RetrieveUpdateAPIView):
+    def get_permissions(self):
+        if self.request.method in {"PATCH", "PUT"}:
+            return [IsAuthenticated(), CanPostStockEntry()]
+        return [IsAuthenticated()]
+
+    def get_serializer_class(self):
+        if self.request.method in {"PATCH", "PUT"}:
+            return PromotionWriteSerializer
+        return PromotionSerializer
+
+    def get_queryset(self):
+        return _scoped_promotion_queryset(
+            self.request.user, self.request.query_params.get("branch")
+        )
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        instance = serializer.instance
+        if not user.can_view_all_branches and (
+            instance.branch_id is None or instance.branch_id != user.branch_id
+        ):
+            raise PermissionDenied(
+                "You may only edit promotions owned by your assigned branch."
+            )
+        serializer.save()
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(
+            instance, data=request.data, partial=True, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(PromotionSerializer(serializer.instance).data)
+
+
+class PosEligiblePromotionsView(APIView):
+    """All dated offers currently available at the resolved selling branch."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        branch = resolve_stock_branch_for_write(
+            request.user, request.query_params.get("branch")
+        )
+        raw_as_of = (request.query_params.get("as_of") or "").strip()
+        as_of = None
+        if raw_as_of:
+            try:
+                as_of = date.fromisoformat(raw_as_of)
+            except ValueError as exc:
+                raise ValidationError(
+                    {"as_of": "Dates must use YYYY-MM-DD format."}
+                ) from exc
+        return Response(
+            [
+                serialize_eligible_promotion(promotion)
+                for promotion in eligible_promotions(branch, as_of=as_of)
+            ]
+        )
+
+
+class DailyExpenseListCreateView(APIView):
+    """Branch-scoped expense ledger with manager-only writes."""
+
+    def get_permissions(self):
+        if self.request.method == "POST":
+            return [IsAuthenticated(), CanPostStockEntry()]
+        return [IsAuthenticated()]
+
+    def get(self, request):
+        params = request.query_params
+        period = resolve_period(params)
+        scope, branch_id = resolve_branch_filter(
+            request.user, params.get("branch")
+        )
+        queryset = DailyExpense.objects.select_related("branch", "recorded_by").filter(
+            expense_date__gte=period["start_date"],
+            expense_date__lte=period["end_date"],
+        )
+        if branch_id:
+            queryset = queryset.filter(branch_id=branch_id)
+        category = (params.get("category") or "").strip()
+        if category:
+            queryset = queryset.filter(category=category)
+        total = queryset.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+        selected_branch = Branch.objects.filter(pk=branch_id).first() if branch_id else None
+        return Response(
+            {
+                "period": {
+                    "preset": period["preset"],
+                    "start_date": period["start_date"].isoformat(),
+                    "end_date": period["end_date"].isoformat(),
+                },
+                "scope": {
+                    "scope": scope,
+                    "branch": (
+                        None
+                        if selected_branch is None
+                        else {
+                            "id": selected_branch.pk,
+                            "code": selected_branch.code,
+                            "name": selected_branch.name,
+                        }
+                    ),
+                },
+                "totals": {
+                    "count": queryset.count(),
+                    "amount": str(total.quantize(Decimal("0.01"))),
+                    "basis": "expense_date",
+                },
+                "results": DailyExpenseSerializer(queryset, many=True).data,
+            }
+        )
+
+    def post(self, request):
+        serializer = DailyExpenseWriteSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        expense = serializer.save()
+        return Response(
+            DailyExpenseSerializer(expense).data,
+            status=(
+                status.HTTP_200_OK
+                if getattr(expense, "_replayed", False)
+                else status.HTTP_201_CREATED
+            ),
+        )
 
 
 class BranchListView(generics.ListCreateAPIView):
